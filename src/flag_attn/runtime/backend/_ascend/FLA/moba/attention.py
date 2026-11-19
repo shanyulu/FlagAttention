@@ -42,6 +42,17 @@ _BLOCK_N_SMALL_D = 32
 _NUM_WARPS = 4
 _NUM_STAGES = 1
 
+# Merge-kernel tiling.  One program owns ``_MERGE_ROWS_PER_PROGRAM`` contiguous
+# ``(token, head)`` rows, which drops the launch size by that factor (rows=32
+# measured fastest on 910B4 for both small and 4.2M-row problems).
+_MERGE_ROWS_PER_PROGRAM = 32
+_MERGE_BLOCK_D = 128
+_MERGE_NUM_WARPS = 4
+# Triton-Ascend rejects launches whose *total* program count exceeds 65535
+# (EE1003/coreDim).  Larger problems are covered by a grid-stride loop over row
+# tiles instead of by growing the grid.
+_MERGE_MAX_PROGRAMS = 65535
+
 
 def _attention_launch_config(head_dim: int, device: torch.device):
     block_d = max(16, triton.next_power_of_2(head_dim))
@@ -304,6 +315,20 @@ def _triton_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_s
     )
 
 
+def _merge_launch_config(num_rows: int, head_dim: int):
+    """Pick the row tile and launch size for the merge kernel.
+
+    Returns ``(rows_per_program, block_d, num_tiles, grid)``.  ``grid`` equals
+    ``cdiv(num_rows, rows_per_program)`` whenever that many programs are legal
+    (<= 65535 on Ascend) and is capped otherwise; the kernel then grid-strides
+    over the remaining row tiles.
+    """
+    rows = _MERGE_ROWS_PER_PROGRAM
+    block_d = min(_MERGE_BLOCK_D, max(16, triton.next_power_of_2(head_dim)))
+    num_tiles = cdiv(num_rows, rows)
+    return rows, block_d, num_tiles, min(num_tiles, _MERGE_MAX_PROGRAMS)
+
+
 def _fused_merge_softmax_triton(
     self_out,
     self_lse,
@@ -313,7 +338,36 @@ def _fused_merge_softmax_triton(
     final_out,
     final_lse,
 ):
-    """Merge local and routed outputs.
+    """Merge local and routed attention outputs over a row tile.
+
+    Each program owns a ``[_MERGE_ROWS_PER_PROGRAM, BLOCK_D]`` slab of rows and
+    computes, for every row, the numerically stable combination of one "self"
+    Softmax-LSE term with up to ``topk`` routed terms::
+
+        m = max(lse_self, lse_route_0, ...)
+        lse = log(exp(lse_self - m) + sum_r exp(lse_route_r - m)) + m
+        out = (exp(lse_self - m) * O_self
+               + sum_r exp(lse_route_r - m) * O_route_r) / exp(lse - m)
+
+    All arithmetic is fp32; only the final store narrows to the output dtype.
+    Missing routes (``route_positions < 0``, used as padding) and empty route
+    sets are skipped exactly.
+
+    Layout (as produced by ``parallel.py``): ``self_out``/``final_out`` are
+    ``(tokens * num_heads, head_dim)`` views, ``self_lse``/``final_lse`` are
+    ``(num_heads, tokens)`` (so ``num_rows`` must be divisible by ``num_heads``),
+    ``route_positions`` is ``(topk, num_rows)`` and ``moba_out``/``moba_lse`` are
+    indexed directly by the route positions.  The grid is
+    ``cdiv(num_rows, rows)`` when legal and is capped at 65535 programs, in
+    which case a program loops over several row tiles (Triton-Ascend rejects
+    larger launches).
+
+    At the worst official shape (``num_rows = 4194304``, ``head_dim = 128``,
+    ``topk = 7``, ``rows = 32``) there are 131072 row tiles, launched as 65535
+    programs that each process two or three tiles: a single launch, no slicing.
+    The kernel has no ``tl.dot`` and allocates no per-program workspace
+    (measured 0 B at every size up to 4.2M rows), so peak device memory is
+    exactly the input and output buffers.
 
     The shared kernel cannot be used: Triton-Ascend fails to legalize its
     ``tl.where(mask, positions, 0)`` scalar materialization, and its autotune
@@ -324,15 +378,14 @@ def _fused_merge_softmax_triton(
     num_rows, head_dim = self_out.shape
     topk = route_positions.shape[0]
     if topk == 0 or moba_out.numel() == 0:
-        _copy_triton(self_out, final_out)
-        _copy_triton(self_lse, final_lse)
+        if final_out.data_ptr() != self_out.data_ptr():
+            _copy_triton(self_out, final_out)
+        if final_lse.data_ptr() != self_lse.data_ptr():
+            _copy_triton(self_lse, final_lse)
         return
 
-    block_d = min(128, max(16, triton.next_power_of_2(head_dim)))
-    # TOPK == 1 lowers to one-element tiles, which Triton-Ascend cannot
-    # legalize; padding the rank axis to two lanes keeps every load masked.
-    block_topk = max(2, triton.next_power_of_2(topk))
-    _fused_merge_softmax_kernel[(num_rows,)](
+    rows, block_d, num_tiles, grid = _merge_launch_config(num_rows, head_dim)
+    _fused_merge_softmax_kernel[(grid,)](
         self_out,
         self_lse,
         moba_out,
@@ -342,6 +395,8 @@ def _fused_merge_softmax_triton(
         final_lse,
         num_rows,
         head_dim,
+        num_tiles,
+        grid,
         self_out.stride(0),
         self_out.stride(1),
         self_lse.stride(0),
@@ -355,11 +410,53 @@ def _fused_merge_softmax_triton(
         final_lse.stride(0),
         final_lse.stride(1),
         num_heads=self_lse.shape[0],
-        NUM_ROUTES=topk,
         BLOCK_D=block_d,
-        TOPK=block_topk,
-        num_warps=4,
+        ROWS=rows,
+        NUM_ROUTES=topk,
+        num_warps=_MERGE_NUM_WARPS,
         num_stages=1,
+    )
+
+
+def _fused_merge_softmax_triton_inplace(
+    self_out,
+    self_lse,
+    moba_out,
+    moba_lse,
+    route_positions,
+    final_out,
+    final_lse,
+):
+    """In-place variant of :func:`_fused_merge_softmax_triton`.
+
+    Safe when ``final_out is self_out`` (and/or ``final_lse is self_lse``), i.e.
+    when the caller wants to merge a ping-pong pair without allocating a third
+    buffer.  Every program reads only the rows it owns from ``self_out`` and
+    ``self_lse`` and writes exactly those rows (the routed terms come from
+    ``moba_out``/``moba_lse``, which must not alias ``self_out``/``final_out``).
+    Row ownership is disjoint by construction - program ``p`` handles row tiles
+    ``p, p + grid, ...`` and a tile covers ``[tile * rows, (tile + 1) * rows)`` -
+    so no program can observe a value another program has already overwritten,
+    and the fp32 weights/LSEs are materialized before the output store.  The
+    same holds per ``BLOCK_D`` chunk when ``head_dim > BLOCK_D``.
+
+    The aliasing requirement is exactly "same tensor or disjoint storage"; the
+    usual ``current_out -> next_out`` ping-pong already satisfies it, and
+    ``self_lse`` may alias ``final_lse`` as well.  No kernel code differs from
+    the out-of-place path, so results are bit-identical to it.
+
+    Memory: the kernel itself allocates no workspace, so the only change is that
+    the caller no longer needs a second output (``num_rows x head_dim``) and LSE
+    buffer - about 1.07 GB + 16 MB at 4.2M rows, D=128 in bf16.
+    """
+    _fused_merge_softmax_triton(
+        self_out,
+        self_lse,
+        moba_out,
+        moba_lse,
+        route_positions,
+        final_out,
+        final_lse,
     )
 
 
@@ -374,6 +471,8 @@ def _fused_merge_softmax_kernel(
     final_lse_ptr,
     num_rows,
     head_dim,
+    num_tiles,
+    num_programs,
     stride_self_row,
     stride_self_d,
     stride_self_lse_head,
@@ -388,69 +487,114 @@ def _fused_merge_softmax_kernel(
     stride_final_lse_token,
     num_heads: tl.constexpr,
     BLOCK_D: tl.constexpr,
-    TOPK: tl.constexpr,
+    ROWS: tl.constexpr,
     NUM_ROUTES: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
-    if row_id >= num_rows:
-        return
+    """Row-tiled merge kernel; see ``_fused_merge_softmax_triton``.
 
-    offs_k = tl.arange(0, TOPK)
-    route_mask = offs_k < NUM_ROUTES
-    positions = tl.load(
-        route_positions_ptr + offs_k * stride_route_rank + row_id * stride_route_row,
-        mask=route_mask,
-        other=-1,
-    )
-    mask_k = route_mask & (positions >= 0)
-    # The rank axis is padded to at least two lanes, so a zero materialization
-    # legalizes; clamping keeps the masked loads free of negative offsets.
-    safe_positions = tl.maximum(positions, tl.zeros((TOPK,), dtype=tl.int32))
-
-    token = row_id // num_heads
-    head = row_id - token * num_heads
-    self_lse = tl.load(self_lse_ptr + head * stride_self_lse_head + token * stride_self_lse_token).to(tl.float32)
-    moba_lse = tl.load(
-        moba_lse_ptr + safe_positions,
-        mask=mask_k,
-        other=-float("inf"),
-    ).to(tl.float32)
-
-    max_lse = tl.maximum(self_lse, tl.max(moba_lse, axis=0))
-    self_se = tl.exp(self_lse - max_lse)
-    moba_se = tl.exp(moba_lse - max_lse)
-    moba_se = tl.where(mask_k, moba_se, 0.0)
-    total_se = self_se + tl.sum(moba_se, axis=0)
-    merged_lse = tl.log(total_se) + max_lse
-    tl.store(
-        final_lse_ptr + head * stride_final_lse_head + token * stride_final_lse_token,
-        merged_lse,
-    )
-
-    inv_total = 1.0 / total_se
-    self_factor = self_se * inv_total
-    moba_factor = moba_se * inv_total
-
+    ``num_tiles = cdiv(num_rows, ROWS)``; program ``p`` processes row tiles
+    ``p, p + num_programs, ...`` so the launch stays within Ascend's 65535
+    program limit while each tile stays small (``[ROWS, BLOCK_D]``).  Rows
+    outside ``[0, num_rows)`` (the tail of the last tile) are masked on every
+    load and store.  The route axis is an unrolled loop, which keeps every tile
+    rank-2 (Triton-Ascend miscompiles rank-1 zero materializations) and lets the
+    compiler reuse the fp32 accumulators across routes.
+    """
+    pid = tl.program_id(0)
+    offs_r = tl.arange(0, ROWS)
     offs_d = tl.arange(0, BLOCK_D)
-    for d_start in range(0, head_dim, BLOCK_D):
-        mask_d = (d_start + offs_d) < head_dim
 
-        self_vals = tl.load(
-            self_out_ptr + row_id * stride_self_row + (d_start + offs_d) * stride_self_d,
-            mask=mask_d,
+    for tile in range(pid, num_tiles, num_programs):
+        row_ids = tile * ROWS + offs_r
+        row_ok = row_ids < num_rows
+        # Clamped row ids keep every masked access free of out-of-range
+        # offsets, which the Ascend compiler requires for masked loads.
+        r = tl.where(row_ok, row_ids, 0)
+
+        token = r // num_heads
+        head = r - token * num_heads
+        self_lse = tl.load(
+            self_lse_ptr + head * stride_self_lse_head + token * stride_self_lse_token,
+            mask=row_ok,
             other=0.0,
         ).to(tl.float32)
-        acc = self_vals * self_factor
 
-        moba_vals = tl.load(
-            moba_out_ptr + safe_positions[:, None] * stride_moba_row + (d_start + offs_d)[None, :] * stride_moba_d,
-            mask=mask_k[:, None] & mask_d[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        acc = acc + tl.sum(moba_vals * moba_factor[:, None], axis=0)
+        # Pass 1: running max over the self term and every live route.
+        max_lse = self_lse
+        for k in tl.static_range(NUM_ROUTES):
+            pos = tl.load(
+                route_positions_ptr + k * stride_route_rank + r * stride_route_row,
+                mask=row_ok,
+                other=-1,
+            )
+            safe_pos = tl.maximum(pos, 0)
+            lse_k = tl.load(
+                moba_lse_ptr + safe_pos,
+                mask=pos >= 0,
+                other=-float("inf"),
+            ).to(tl.float32)
+            max_lse = tl.maximum(max_lse, lse_k)
 
+        # Pass 2: normalizer.  Padding lanes load -inf and are forced to 0.
+        self_se = tl.exp(self_lse - max_lse)
+        total_se = self_se
+        for k in tl.static_range(NUM_ROUTES):
+            pos = tl.load(
+                route_positions_ptr + k * stride_route_rank + r * stride_route_row,
+                mask=row_ok,
+                other=-1,
+            )
+            safe_pos = tl.maximum(pos, 0)
+            lse_k = tl.load(
+                moba_lse_ptr + safe_pos,
+                mask=pos >= 0,
+                other=-float("inf"),
+            ).to(tl.float32)
+            total_se += tl.where(pos >= 0, tl.exp(lse_k - max_lse), 0.0)
+
+        merged_lse = tl.log(total_se) + max_lse
         tl.store(
-            out_ptr + row_id * stride_out_row + (d_start + offs_d) * stride_out_d,
-            acc,
-            mask=mask_d,
+            final_lse_ptr + head * stride_final_lse_head + token * stride_final_lse_token,
+            merged_lse,
+            mask=row_ok,
         )
+
+        inv_total = 1.0 / total_se
+        self_factor = self_se * inv_total
+
+        for d_start in range(0, head_dim, BLOCK_D):
+            cols = d_start + offs_d
+            mask_d = cols < head_dim
+            self_vals = tl.load(
+                self_out_ptr + r[:, None] * stride_self_row + cols[None, :] * stride_self_d,
+                mask=row_ok[:, None] & mask_d[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc = self_vals * self_factor[:, None]
+
+            for k in tl.static_range(NUM_ROUTES):
+                pos = tl.load(
+                    route_positions_ptr + k * stride_route_rank + r * stride_route_row,
+                    mask=row_ok,
+                    other=-1,
+                )
+                safe_pos = tl.maximum(pos, 0)
+                mask_k = pos >= 0
+                lse_k = tl.load(
+                    moba_lse_ptr + safe_pos,
+                    mask=mask_k,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                factor_k = tl.where(mask_k, tl.exp(lse_k - max_lse), 0.0) * inv_total
+                vals = tl.load(
+                    moba_out_ptr + safe_pos[:, None] * stride_moba_row + cols[None, :] * stride_moba_d,
+                    mask=mask_k[:, None] & mask_d[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc += vals * factor_k[:, None]
+
+            tl.store(
+                out_ptr + r[:, None] * stride_out_row + cols[None, :] * stride_out_d,
+                acc,
+                mask=row_ok[:, None] & mask_d[None, :],
+            )

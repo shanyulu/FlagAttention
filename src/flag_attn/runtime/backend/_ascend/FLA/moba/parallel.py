@@ -21,6 +21,7 @@ import torch
 from flag_attn.runtime.backend._ascend.FLA.moba.attention import (
     _attention_launch_config,
     _fused_merge_softmax_triton,
+    _fused_merge_softmax_triton_inplace,
     _routed_sparse_attention_triton,
     _triton_varlen_backward,
     _triton_varlen_forward,
@@ -346,8 +347,15 @@ def _moba_attn_varlen_inference(
     )
     current_out = local_out
     current_lse = local_lse
-    next_out = torch.empty_like(q)
-    next_lse = torch.empty_like(local_lse)
+    if len(rank_passes) == 1:
+        # A single pass can merge in place: each program reads only the rows it
+        # writes, so the routed terms never alias the destination. This drops
+        # one output-sized buffer (1 GiB at the largest official shape).
+        next_out = current_out
+        next_lse = current_lse
+    else:
+        next_out = torch.empty_like(q)
+        next_lse = torch.empty_like(local_lse)
     for rank_start, rank_end in rank_passes:
         rank_chunks = selected_chunks[rank_start:rank_end]
         (
@@ -375,7 +383,7 @@ def _moba_attn_varlen_inference(
             max_chunks_per_sequence,
             moba_chunk_size,
         )
-        _fused_merge_softmax_triton(
+        _fused_merge_softmax_triton_inplace(
             current_out.view(-1, head_dim),
             current_lse,
             route_out,
