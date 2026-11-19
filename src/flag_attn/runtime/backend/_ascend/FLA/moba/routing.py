@@ -565,25 +565,55 @@ class _GatherMobaQNpu(torch.autograd.Function):
         return grad_q.to(grad_output.dtype).view(ctx.q_shape), None
 
 
-def _compact_routes(selected_chunks: torch.Tensor, num_chunks: int, num_heads: int, seqlen: int):
-    """Exact, atomic-free compaction of (rank, head, token) routes.
+_ROUTE_SCATTER_BLOCK = 4096
 
-    ``tl.atomic_add`` cannot allocate unique slots on Ascend, so routes are
-    ordered by a stable sort on (expert, slot).  The resulting expert slices and
-    per-route positions are identical to the CUDA counter-based compaction.
+
+@triton.jit
+def _scatter_route_metadata_kernel(
+    order_ptr,
+    route_positions_ptr,
+    num_slots,
+    num_routes_ptr,
+    BLOCK: tl.constexpr,
+):
+    """Invert the expert-sorted permutation into compacted route positions.
+
+    ``order[j]`` is the slot of the j-th compacted route, so ``route_positions``
+    receives the global compacted position ``j`` at slot ``order[j]``.  Every
+    address is written exactly once (``order`` is a permutation), which is what
+    ``tl.atomic_add`` cannot guarantee on this hardware.  Invalid routes sort
+    past ``num_routes`` and get -1.
+
+    Only the scatter is done here: Triton-Ascend's integer ``//``/``%`` are
+    approximate for values near 2**24 and would mangle the tail routes of every
+    rank, so ``query_indices`` is derived with an exact torch remainder instead.
+    """
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < num_slots
+    slot = tl.load(order_ptr + offsets, mask=mask, other=0)
+    num_routes = tl.load(num_routes_ptr)
+    tl.store(
+        route_positions_ptr + slot,
+        tl.where(offsets < num_routes, offsets, -1),
+        mask=mask,
+    )
+
+
+def _compact_routes_int64(selected_chunks: torch.Tensor, num_chunks: int, num_heads: int, seqlen: int):
+    """Fallback for expert spaces that float32 cannot represent exactly.
+
+    ``num_chunks * num_heads`` reaching 2**24 needs >128M chunks, which no
+    supported sequence length produces; keep the exact int64 path anyway.
     """
     topk = selected_chunks.shape[0]
     device = selected_chunks.device
     num_slots = selected_chunks.numel()
     num_experts = num_chunks * num_heads
 
-    # [rank, token, head] order makes expert = chunk * heads + head.
     flat = selected_chunks.permute(0, 2, 1).reshape(-1)
     slots = torch.arange(num_slots, device=device, dtype=torch.int64)
     heads = slots.remainder(num_heads)
     tokens = slots.div(num_heads, rounding_mode="floor").remainder(seqlen)
-    # Out-of-range chunk ids are treated as invalid routes; the kernels only
-    # emit ids in [0, num_chunks) and -1 for "no candidate".
     valid = (flat >= 0) & (flat < num_chunks)
     experts = torch.where(valid, flat.to(torch.int64) * num_heads + heads, num_experts)
 
@@ -606,25 +636,97 @@ def _compact_routes(selected_chunks: torch.Tensor, num_chunks: int, num_heads: i
     return query_indices, route_positions, expert_counts, expert_offsets
 
 
-def _build_route_descriptors(expert_counts, expert_offsets, num_experts, num_slots, block_m, device):
-    """Deterministic (expert, tile start) list sized by the CUDA capacity bound."""
-    tile_counts = (expert_counts + (block_m - 1)) // block_m
-    tile_offsets = tile_counts.cumsum(0, dtype=torch.int32) - tile_counts
-    total_tiles = tile_offsets[-1]
-    experts = torch.arange(num_experts, device=device, dtype=torch.int32)
-    repeated_experts = torch.repeat_interleave(experts, tile_counts.to(torch.int64))
-    tile_starts = torch.repeat_interleave(tile_offsets.to(torch.int64), tile_counts.to(torch.int64))
-    tile_index = torch.arange(total_tiles, device=device, dtype=torch.int64) - tile_starts
+def _compact_routes(selected_chunks: torch.Tensor, num_chunks: int, num_heads: int, seqlen: int):
+    """Exact, atomic-free compaction of (rank, head, token) routes.
 
+    ``tl.atomic_add`` cannot allocate unique slots on Ascend, so routes are
+    ordered by a sort on the expert id.  The sort key is FP32 because
+    ``torch.sort`` runs int64 on AiCPU (6.5 s of a 7.6 s stage at 29.4M slots)
+    while FP32 sort runs on AiCore (52 ms); every expert id is below 2**24, so
+    the key is exact.  The resulting expert slices and per-route positions are
+    equivalent to the CUDA counter-based compaction (any within-expert order is
+    valid).
+
+    Invalid routes (chunk id out of range) sort last under the sentinel
+    ``num_experts``; they are not counted and their route position stays -1.
+    """
+    topk = selected_chunks.shape[0]
+    device = selected_chunks.device
+    num_slots = selected_chunks.numel()
+    num_experts = num_chunks * num_heads
+    if num_experts >= (1 << 24):
+        return _compact_routes_int64(selected_chunks, num_chunks, num_heads, seqlen)
+    if num_slots == 0:
+        route_positions = torch.empty(
+            (topk, seqlen * num_heads), device=device, dtype=torch.int32
+        )
+        return (
+            torch.empty((0,), device=device, dtype=torch.int32),
+            route_positions,
+            torch.zeros((num_experts,), device=device, dtype=torch.int32),
+            torch.zeros((num_experts + 1,), device=device, dtype=torch.int32),
+        )
+
+    # [rank, token, head] order makes expert = chunk * heads + head.
+    flat = selected_chunks.permute(0, 2, 1).reshape(-1)
+    heads_of_slot = torch.arange(num_slots, device=device, dtype=torch.int32) % num_heads
+    valid = (flat >= 0) & (flat < num_chunks)
+    experts = torch.where(valid, flat * num_heads + heads_of_slot, num_experts)
+
+    sorted_experts, order = torch.sort(experts.to(torch.float32))
+    # Offsets come from a binary search over the sorted key: no bincount (which
+    # is also AiCPU) and no cumsum over the route axis are needed.
+    limits = torch.arange(num_experts + 1, device=device, dtype=torch.float32)
+    expert_offsets = torch.searchsorted(sorted_experts, limits).to(torch.int32)
+    expert_counts = expert_offsets[1:] - expert_offsets[:-1]
+
+    route_positions = torch.empty((num_slots,), device=device, dtype=torch.int32)
+    # slots are laid out as [rank, token, head], so the compacted query index of
+    # a slot is exactly slot % (seqlen * num_heads).
+    order = order.to(torch.int32)
+    query_indices = order % (seqlen * num_heads)
+    _scatter_route_metadata_kernel[(cdiv(num_slots, _ROUTE_SCATTER_BLOCK),)](
+        order,
+        route_positions,
+        num_slots,
+        expert_offsets[num_experts:],
+        BLOCK=_ROUTE_SCATTER_BLOCK,
+        num_warps=4,
+        num_stages=1,
+    )
+    route_positions = route_positions.view(topk, seqlen, num_heads).reshape(topk, seqlen * num_heads)
+    return query_indices, route_positions, expert_counts, expert_offsets
+
+
+def _build_route_descriptors(expert_counts, expert_offsets, num_experts, num_slots, block_m, device):
+    """Deterministic (expert, tile start) list sized by the CUDA capacity bound.
+
+    Descriptors are expert-major, one per ``block_m`` routes of an expert.  They
+    are derived with a vectorized binary search over the inclusive tile prefix
+    sum instead of ``repeat_interleave``, which ran on AiCPU (167 ms at 491K
+    descriptors).  No route counts are read back to Python.
+    """
     capacity = cdiv(num_slots, block_m) + num_experts
-    descriptor_experts = torch.full((capacity,), -1, device=device, dtype=torch.int32)
-    descriptor_starts = torch.full((capacity,), -1, device=device, dtype=torch.int32)
-    targets = tile_starts + tile_index
-    descriptor_experts.index_copy_(0, targets, repeated_experts)
-    descriptor_starts.index_copy_(
-        0,
-        targets,
-        expert_offsets.index_select(0, repeated_experts.to(torch.int64)) + tile_index.to(torch.int32) * block_m,
+    if num_experts == 0:
+        empty = torch.full((capacity,), -1, device=device, dtype=torch.int32)
+        return empty, torch.full_like(empty, -1)
+
+    tile_counts = (expert_counts + (block_m - 1)) // block_m
+    tile_ends = tile_counts.cumsum(0, dtype=torch.int32)
+    tile_offsets = tile_ends - tile_counts
+    total_tiles = tile_ends[-1]
+    positions = torch.arange(capacity, device=device, dtype=torch.int32)
+    # First expert whose inclusive tile end exceeds the descriptor index. Empty
+    # experts share their end with the previous expert and are skipped.
+    expert_of_tile = torch.searchsorted(tile_ends, positions, right=True).to(torch.int32)
+    live = positions < total_tiles
+    safe_experts = torch.where(live, expert_of_tile, 0).clamp_(0, num_experts - 1).to(torch.int64)
+    descriptor_experts = torch.where(live, expert_of_tile, -1)
+    descriptor_starts = torch.where(
+        live,
+        expert_offsets.index_select(0, safe_experts)
+        + (positions - tile_offsets.index_select(0, safe_experts)) * block_m,
+        -1,
     )
     return descriptor_experts, descriptor_starts
 
