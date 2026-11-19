@@ -1201,6 +1201,7 @@ def _compute_selected_chunks_batched_streaming_triton(
     max_seqlen: int,
     max_chunks_per_sequence: int,
     topk: int,
+    chunk_size: int | None = None,
 ) -> torch.Tensor:
     """Batch-aware streaming top-k for dense-slot inference metadata."""
     if q.device.type == "npu":
@@ -1216,6 +1217,7 @@ def _compute_selected_chunks_batched_streaming_triton(
             max_seqlen,
             max_chunks_per_sequence,
             topk,
+            chunk_size,
         )
     num_chunk_slots, num_kv_heads, head_dim = chunk_means.shape
     num_heads = q.shape[1]

@@ -113,6 +113,7 @@ def _chunk_topk_batched_streaming_kernel(
     HEAD_DIM: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     MAX_CHUNKS_PER_SEQUENCE: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
     TOPK: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
     BLOCK_TOK: tl.constexpr,
@@ -147,7 +148,23 @@ def _chunk_topk_batched_streaming_kernel(
     best_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1, dtype=tl.int32)
     chunk_base = batch * MAX_CHUNKS_PER_SEQUENCE
 
-    for local_start in range(0, MAX_CHUNKS_PER_SEQUENCE, BLOCK_CHUNK):
+    # A historical chunk c ends at start + (c + 1) * CHUNK_SIZE, so only the
+    # chunks below the causal frontier of this tile's last token can be
+    # selected. Scanning that prefix instead of the per-sequence capacity is
+    # exact: every excluded chunk fails the ``token >= chunk_end`` test anyway.
+    if CHUNK_SIZE > 0:
+        local_last = tl.minimum(
+            pid_tok * BLOCK_TOK + BLOCK_TOK - 1,
+            sequence_end - sequence_start - 1,
+        )
+        history_chunks = tl.maximum(local_last // CHUNK_SIZE, 0)
+        history_chunks = tl.minimum(history_chunks, MAX_CHUNKS_PER_SEQUENCE)
+        num_chunk_tiles = (history_chunks + BLOCK_CHUNK - 1) // BLOCK_CHUNK
+    else:
+        num_chunk_tiles = (MAX_CHUNKS_PER_SEQUENCE + BLOCK_CHUNK - 1) // BLOCK_CHUNK
+
+    for chunk_tile in range(0, num_chunk_tiles):
+        local_start = chunk_tile * BLOCK_CHUNK
         local_chunks = local_start + chunk_rows
         chunk_mask = local_chunks < MAX_CHUNKS_PER_SEQUENCE
         chunk_offsets = chunk_base + local_chunks
@@ -205,6 +222,7 @@ def _compute_selected_chunks_batched_streaming_triton(
     max_seqlen: int,
     max_chunks_per_sequence: int,
     topk: int,
+    chunk_size: int | None = None,
 ) -> torch.Tensor:
     num_chunk_slots, num_kv_heads, head_dim = chunk_means.shape
     num_heads = q.shape[1]
@@ -266,6 +284,7 @@ def _compute_selected_chunks_batched_streaming_triton(
         HEAD_DIM=head_dim,
         GROUP_SIZE=num_heads // num_kv_heads,
         MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
+        CHUNK_SIZE=chunk_size if chunk_size is not None else 0,
         TOPK=topk,
         BLOCK_TOPK=block_topk,
         BLOCK_TOK=block_tok,

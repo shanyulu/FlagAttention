@@ -14,6 +14,8 @@
 
 """Ascend orchestration for Triton MoBA (forward, inference, backward)."""
 
+import os
+
 import torch
 
 from flag_attn.runtime.backend._ascend.FLA.moba.attention import (
@@ -42,9 +44,23 @@ from flag_attn.runtime.backend._ascend.FLA.moba.routing import (
     gather_moba_q,
 )
 
-# Soft budget for routed-attention output payloads processed in one pass. It is
-# neither a strict peak-memory limit nor an accounting of all workspace.
+# Soft budget for routed-attention output payloads processed in one pass. The
+# 910B has far more HBM than the smallest device this limit was chosen for, so
+# the budget follows the memory that is actually free; the CUDA-tuned 512 MiB
+# floor made every long sequence use one pass per rank.
 _SPARSE_ROUTE_OUT_BUDGET_BYTES = 512 * 1024 * 1024
+
+
+def _route_out_budget_bytes() -> int:
+    override = os.environ.get("FLAG_ATTN_MOBA_ROUTE_BUDGET_BYTES")
+    if override:
+        return int(override)
+    floor = _SPARSE_ROUTE_OUT_BUDGET_BYTES
+    try:
+        free_bytes, _ = torch.npu.mem_get_info()
+    except Exception:
+        return floor
+    return max(floor, int(free_bytes * 0.5))
 
 
 class MixedAttention(torch.autograd.Function):
@@ -227,6 +243,36 @@ class MixedAttention(torch.autograd.Function):
         return dq, dk, dv, None, dmq, dmkv, None, None, None, None, None, None, None
 
 
+
+def _plan_rank_passes(selected_chunks, head_dim: int, element_size: int):
+    """Group historical ranks into as few route passes as the output budget allows.
+
+    The previous policy sized every pass by the *worst case* row count
+    ``tokens * heads``, which forced one pass per rank on long sequences. The
+    actual routed row count of a rank is much smaller (a rank only has routes
+    for tokens past its chunk), so grouping by the measured row count removes
+    redundant merge/reload work while keeping the routed-attention output under
+    the same byte budget.
+    """
+    num_ranks = selected_chunks.shape[0]
+    if num_ranks <= 0:
+        return []
+    bytes_per_row = head_dim * element_size + 4  # output row + fp32 lse
+    budget_rows = max(1, _route_out_budget_bytes() // max(bytes_per_row, 1))
+    counts = (selected_chunks >= 0).sum(dim=(1, 2)).tolist()
+    passes = []
+    start = 0
+    rows = 0
+    for rank, count in enumerate(counts):
+        if rank > start and rows + count > budget_rows:
+            passes.append((start, rank))
+            start = rank
+            rows = 0
+        rows += count
+    passes.append((start, num_ranks))
+    return passes
+
+
 def _moba_attn_varlen_inference(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -290,22 +336,19 @@ def _moba_attn_varlen_inference(
         max_seqlen,
         max_chunks_per_sequence,
         historical_topk,
+        moba_chunk_size,
     )
     block_m = _attention_launch_config(head_dim, q.device)[0]
-    bytes_per_rank = seqlen * num_q_heads * head_dim * q.element_size()
-    ranks_per_pass = max(
-        1,
-        min(
-            historical_topk,
-            _SPARSE_ROUTE_OUT_BUDGET_BYTES // max(bytes_per_rank, 1),
-        ),
+    rank_passes = _plan_rank_passes(
+        selected_chunks,
+        head_dim=head_dim,
+        element_size=q.element_size(),
     )
     current_out = local_out
     current_lse = local_lse
     next_out = torch.empty_like(q)
     next_lse = torch.empty_like(local_lse)
-    for rank_start in range(0, historical_topk, ranks_per_pass):
-        rank_end = min(rank_start + ranks_per_pass, historical_topk)
+    for rank_start, rank_end in rank_passes:
         rank_chunks = selected_chunks[rank_start:rank_end]
         (
             query_indices,
