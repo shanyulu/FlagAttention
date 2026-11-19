@@ -256,13 +256,30 @@ def _plan_rank_passes(selected_chunks, head_dim: int, element_size: int):
     for tokens past its chunk), so grouping by the measured row count removes
     redundant merge/reload work while keeping the routed-attention output under
     the same byte budget.
+
+    A second, independent bound is the int32 element index that the kernels use
+    for routed rows.  Triton-Ascend computes ``row * head_dim`` in int32 inside
+    the merge gather, so a pass with ``rows * head_dim >= 2**31`` wraps and traps
+    on the vector core (observed as an aivec error at 262144 tokens, where 29.4M
+    route rows x 128 columns is 3.76e9 elements).  The cap is in *elements*, not
+    bytes: 65536 tokens (940M elements, 1.88 GB) already exceeds the byte bound
+    and still runs correctly.
     """
     num_ranks = selected_chunks.shape[0]
     if num_ranks <= 0:
         return []
     bytes_per_row = head_dim * element_size + 4  # output row + fp32 lse
     budget_rows = max(1, _route_out_budget_bytes() // max(bytes_per_row, 1))
+    element_cap_rows = (2**31 - 1) // max(head_dim, 1)
+    budget_rows = min(budget_rows, element_cap_rows)
     counts = (selected_chunks >= 0).sum(dim=(1, 2)).tolist()
+    if counts and max(counts) > element_cap_rows:
+        raise ValueError(
+            "a single routing rank has "
+            f"{max(counts)} rows, which exceeds the int32 router output index "
+            f"bound ({element_cap_rows} rows at head_dim={head_dim}); "
+            "reduce the sequence length or the head count"
+        )
     passes = []
     start = 0
     rows = 0
