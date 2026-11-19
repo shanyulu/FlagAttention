@@ -47,8 +47,10 @@ from flag_attn.runtime.backend._ascend.FLA.moba.routing import (
 
 # Soft budget for routed-attention output payloads processed in one pass. The
 # 910B has far more HBM than the smallest device this limit was chosen for, so
-# the budget follows the memory that is actually free; the CUDA-tuned 512 MiB
-# floor made every long sequence use one pass per rank.
+# the budget follows the device capacity; the CUDA-tuned 512 MiB floor made
+# every long sequence use one pass per rank. The *total* capacity is used rather
+# than the currently free bytes so that the pass plan (and therefore the latency
+# of a repeated call) does not depend on allocator caching history.
 _SPARSE_ROUTE_OUT_BUDGET_BYTES = 512 * 1024 * 1024
 
 
@@ -58,10 +60,10 @@ def _route_out_budget_bytes() -> int:
         return int(override)
     floor = _SPARSE_ROUTE_OUT_BUDGET_BYTES
     try:
-        free_bytes, _ = torch.npu.mem_get_info()
+        _, total_bytes = torch.npu.mem_get_info()
     except Exception:
         return floor
-    return max(floor, int(free_bytes * 0.5))
+    return max(floor, int(total_bytes * 0.5))
 
 
 class MixedAttention(torch.autograd.Function):
