@@ -43,7 +43,7 @@ from flag_attn.FLA.moba.routing import (
 )
 
 _NEGATIVE_SENTINEL = -3.0e38
-_INT_MAX = 0x7FFFFFFF
+# FP32 ids: chunk offsets are far below 2**24, so FP32 holds them exactly.
 
 # Ascend rejects any launch whose grid product exceeds this value
 # (``Invalid_Argument EE1003 ... value N for parameter coreDim is invalid``).
@@ -93,54 +93,111 @@ _GATHER_KV_ROWS_PER_SLICE = 8192
 _EXPAND_PROGRAMS_PER_SLICE = min(_MAX_LAUNCH_GRID, _workspace_programs(0))
 
 
-@triton.jit
-def _best_score_and_id(scores, ids):
-    """Row-wise best valid score, breaking ties with the smallest chunk id.
+def _streaming_tile_shape(history_chunks: int, block_topk: int):
+    """Tile policy for the streaming routing scans: (BLOCK_TOK, BLOCK_CHUNK).
 
-    Only candidates with a non-negative id participate, so a lane holding NaN
-    (possible when a masked operand degenerates) can never be selected. Rows
-    with no valid candidate report id -1 and the negative sentinel score so the
-    callers never propagate a fabricated chunk index.
+    Measured on the 910B. A 128-token tile is best for the common rank widths:
+    the scan is bound by the dependent rank chain, not by the cube dot, so the
+    win comes from fewer programs each covering more tokens. A 64-wide chunk
+    tile only pays once the history spans several of them; below that the wider
+    tile is mostly masked and its extra rank lanes are pure cost.
+
+    Wide rank tiles are different: at BLOCK_TOPK=64 the keep lists and the
+    merged candidate tile alone need more than the 192 KiB unified buffer at 128
+    tokens, so the narrow 16x32 tile is the widest that still compiles there.
     """
-    valid = ids >= 0
-    masked_scores = tl.where(valid, scores, -3.0e38)
-    best = tl.max(masked_scores, axis=1)
-    selected = tl.where(valid & (scores == best[:, None]), ids, 0x7FFFFFFF)
-    best_id = tl.min(selected, axis=1)
-    best_id = tl.where(best_id == 0x7FFFFFFF, -1, best_id)
-    best = tl.where(best_id >= 0, best, -3.0e38)
-    return best, best_id
+    if block_topk > 16:
+        return 16, 32
+    return 128, (32 if history_chunks <= 32 else 64)
+
+
+def _training_tile_shape(num_chunks: int, block_d: int, block_topk: int):
+    """Tile policy for the compacted training scan: (BLOCK_TOK, BLOCK_CHUNK).
+
+    Triton-Ascend lowers a chunk loop with a single compile-time trip count into
+    a body that is ~20x slower per program than the same body inside a loop with
+    two or more trips, so the chunk tile is chosen to keep at least two trips
+    whenever that does not cost more than the narrower tile. 128x32 does not fit
+    the unified buffer at ``head_dim == 128``, and a BLOCK_TOPK of 32/64 keeps
+    only the baseline 16x32 tile inside it.
+    """
+    if block_topk > 16:
+        return 16, 32
+    if num_chunks <= 32:
+        return 128, 16
+    if num_chunks <= 64:
+        return 64, 32
+    if block_d <= 64:
+        return 128, 64
+    return 64, 64
 
 
 @triton.jit
-def _rank_candidates(scores, ids, keep_scores, keep_ids, BLOCK_K: tl.constexpr):
-    """Keep the best BLOCK_K candidates of a score tile, best rank first."""
+def _rank_candidates(scores, lane, id_base, keep_scores, keep_ids, BLOCK_K: tl.constexpr):
+    """Keep the best BLOCK_K candidates of one chunk tile, best rank first.
+
+    Validity travels inside ``scores``: masked lanes hold the negative sentinel,
+    so a single maximum finds the winner and no id tile is needed. Chunk ids in
+    a tile are ``id_base + lane`` and therefore increase with the lane index, so
+    the reference tie-break (equal scores pick the smallest chunk id) is the
+    smallest lane and reduces to an FP32 minimum over the lane index.
+
+    Every reduction here stays in FP32 on purpose: INT32 row reductions on the
+    Ascend vector unit are substantially slower, and the batched routing scan is
+    a dependent rank chain, so they dominate its runtime. Lanes are dropped by
+    identity rather than by score so that exact score ties fill consecutive
+    ranks exactly like the reference.
+    """
     slots = tl.arange(0, BLOCK_K)
     for rank in tl.static_range(0, BLOCK_K):
-        best, best_id = _best_score_and_id(scores, ids)
-        keep_scores = tl.where(slots[None, :] == rank, best[:, None], keep_scores)
-        keep_ids = tl.where(slots[None, :] == rank, best_id[:, None], keep_ids)
-        dropped = ids == best_id[:, None]
-        scores = tl.where(dropped, -3.0e38, scores)
-        ids = tl.where(dropped, -1, ids)
+        best = tl.max(scores, axis=1)
+        pick = tl.min(tl.where(scores == best[:, None], lane, 1.0e9), axis=1)
+        valid = best > -3.0e38
+        keep_scores = tl.where(
+            slots[None, :] == rank,
+            tl.where(valid, best, -3.0e38)[:, None],
+            keep_scores,
+        )
+        keep_ids = tl.where(
+            slots[None, :] == rank,
+            tl.where(valid, id_base + pick, -1.0)[:, None],
+            keep_ids,
+        )
+        scores = tl.where(lane == pick[:, None], -3.0e38, scores)
     return keep_scores, keep_ids
 
 
 @triton.jit
 def _merge_candidates(best_scores, best_ids, tile_scores, tile_ids, BLOCK_TOK: tl.constexpr, BLOCK_K: tl.constexpr):
-    """Merge two rank-sorted candidate lists keeping the global best BLOCK_K."""
+    """Merge two candidate lists keeping the global best BLOCK_K.
+
+    Ids arrive already ordered by chunk, so the smallest id wins an exact score
+    tie; dropping by id (not by score) keeps tied candidates on consecutive
+    ranks. Ids are FP32 so both reductions stay on the fast path.
+    """
     candidates_scores = tl.reshape(tl.join(best_scores, tile_scores), (BLOCK_TOK, 2 * BLOCK_K))
     candidates_ids = tl.reshape(tl.join(best_ids, tile_ids), (BLOCK_TOK, 2 * BLOCK_K))
     merged_scores = tl.full([BLOCK_TOK, BLOCK_K], -3.0e38, dtype=tl.float32)
-    merged_ids = tl.full([BLOCK_TOK, BLOCK_K], -1, dtype=tl.int32)
+    merged_ids = tl.full([BLOCK_TOK, BLOCK_K], -1.0, dtype=tl.float32)
     slots = tl.arange(0, BLOCK_K)
     for rank in tl.static_range(0, BLOCK_K):
-        best, best_id = _best_score_and_id(candidates_scores, candidates_ids)
-        merged_scores = tl.where(slots[None, :] == rank, best[:, None], merged_scores)
-        merged_ids = tl.where(slots[None, :] == rank, best_id[:, None], merged_ids)
-        dropped = candidates_ids == best_id[:, None]
-        candidates_scores = tl.where(dropped, -3.0e38, candidates_scores)
-        candidates_ids = tl.where(dropped, -1, candidates_ids)
+        best = tl.max(candidates_scores, axis=1)
+        valid = best > -3.0e38
+        best_id = tl.min(
+            tl.where(candidates_scores == best[:, None], candidates_ids, 1.0e9),
+            axis=1,
+        )
+        merged_scores = tl.where(
+            slots[None, :] == rank,
+            tl.where(valid, best, -3.0e38)[:, None],
+            merged_scores,
+        )
+        merged_ids = tl.where(
+            slots[None, :] == rank,
+            tl.where(valid, best_id, -1.0)[:, None],
+            merged_ids,
+        )
+        candidates_scores = tl.where(candidates_ids == best_id[:, None], -3.0e38, candidates_scores)
     return merged_scores, merged_ids
 
 
@@ -190,6 +247,7 @@ def _chunk_topk_batched_streaming_kernel(
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < HEAD_DIM
     chunk_rows = tl.arange(0, BLOCK_CHUNK)
+    lane = chunk_rows.to(tl.float32)[None, :]
 
     q_values = tl.load(
         q_ptr + offs_token[:, None] * stride_q_seq + pid_head * stride_q_head + offs_d[None, :] * stride_q_d,
@@ -198,7 +256,7 @@ def _chunk_topk_batched_streaming_kernel(
     )
 
     best_scores = tl.full([BLOCK_TOK, BLOCK_TOPK], -3.0e38, dtype=tl.float32)
-    best_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1, dtype=tl.int32)
+    best_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1.0, dtype=tl.float32)
     chunk_base = batch * MAX_CHUNKS_PER_SEQUENCE
 
     # A historical chunk c ends at start + (c + 1) * CHUNK_SIZE, so only the
@@ -241,11 +299,17 @@ def _chunk_topk_batched_streaming_kernel(
             & (offs_token[:, None] >= chunk_end[None, :])
         )
         scores = tl.where(valid, gating, -3.0e38)
-        ids = tl.where(valid, chunk_offsets[None, :], -1)
 
         tile_scores = tl.full([BLOCK_TOK, BLOCK_TOPK], -3.0e38, dtype=tl.float32)
-        tile_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1, dtype=tl.int32)
-        tile_scores, tile_ids = _rank_candidates(scores, ids, tile_scores, tile_ids, BLOCK_TOPK)
+        tile_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1.0, dtype=tl.float32)
+        tile_scores, tile_ids = _rank_candidates(
+            scores,
+            lane,
+            (chunk_base + local_start).to(tl.float32),
+            tile_scores,
+            tile_ids,
+            BLOCK_TOPK,
+        )
         best_scores, best_ids = _merge_candidates(
             best_scores,
             best_ids,
@@ -256,7 +320,7 @@ def _chunk_topk_batched_streaming_kernel(
         )
 
     rank_offsets = tl.arange(0, BLOCK_TOPK)
-    selected = tl.trans(best_ids)
+    selected = tl.trans(best_ids).to(tl.int32)
     tl.store(
         selected_chunks_ptr
         + rank_offsets[:, None] * stride_selected_rank
@@ -312,11 +376,8 @@ def _compute_selected_chunks_batched_streaming_triton(
         dtype=torch.int32,
     )
 
-    block_chunk = 32
-    # The rank loop is unrolled, so wider tiles multiply the compiled body. A
-    # 32-token tile is the widest that fits the 910B unified buffer at K=8.
-    block_tok = 32 if block_topk <= 16 else 16
     block_d = max(16, triton.next_power_of_2(head_dim))
+    block_tok, block_chunk = _streaming_tile_shape(max_chunks_per_sequence, block_topk)
     num_token_blocks = cdiv(max_seqlen, block_tok)
     # ``batch`` selects dense chunk slots, so it stays a global index via
     # ``batch_offset``: both grid dimensions can then be partitioned.
@@ -404,6 +465,7 @@ def _chunk_topk_streaming_kernel(
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < HEAD_DIM
     chunk_rows = tl.arange(0, BLOCK_CHUNK)
+    lane = chunk_rows.to(tl.float32)[None, :]
 
     q_values = tl.load(
         q_ptr + offs_token[:, None] * stride_q_seq + pid_head * stride_q_head + offs_d[None, :] * stride_q_d,
@@ -412,7 +474,7 @@ def _chunk_topk_streaming_kernel(
     )
 
     best_scores = tl.full([BLOCK_TOK, BLOCK_TOPK], -3.0e38, dtype=tl.float32)
-    best_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1, dtype=tl.int32)
+    best_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1.0, dtype=tl.float32)
 
     for chunk_start in range(0, NUM_CHUNKS, BLOCK_CHUNK):
         chunk_offsets = chunk_start + chunk_rows
@@ -438,11 +500,17 @@ def _chunk_topk_streaming_kernel(
             & (offs_token[:, None] < batch_end[None, :])
         )
         scores = tl.where(valid, gating, -3.0e38)
-        ids = tl.where(valid, chunk_offsets[None, :], -1)
 
         tile_scores = tl.full([BLOCK_TOK, BLOCK_TOPK], -3.0e38, dtype=tl.float32)
-        tile_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1, dtype=tl.int32)
-        tile_scores, tile_ids = _rank_candidates(scores, ids, tile_scores, tile_ids, BLOCK_TOPK)
+        tile_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1.0, dtype=tl.float32)
+        tile_scores, tile_ids = _rank_candidates(
+            scores,
+            lane,
+            chunk_start.to(tl.float32),
+            tile_scores,
+            tile_ids,
+            BLOCK_TOPK,
+        )
         best_scores, best_ids = _merge_candidates(
             best_scores,
             best_ids,
@@ -453,7 +521,7 @@ def _chunk_topk_streaming_kernel(
         )
 
     rank_offsets = tl.arange(0, BLOCK_TOPK)
-    selected = tl.trans(best_ids)
+    selected = tl.trans(best_ids).to(tl.int32)
     tl.store(
         selected_chunks_ptr
         + rank_offsets[:, None] * stride_selected_rank
@@ -546,9 +614,8 @@ def _compute_selected_chunks_streaming_triton(
         dtype=torch.int32,
     )
 
-    block_chunk = 32
-    block_tok = 32 if block_topk <= 16 else 16
     block_d = max(16, triton.next_power_of_2(head_dim))
+    block_tok, block_chunk = _training_tile_shape(num_chunks, block_d, block_topk)
     num_token_blocks = cdiv(q.shape[0], block_tok)
     # Token blocks are independent, so the launch axis can be partitioned.
     blocks_per_launch = max(1, min(_TOPK_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID) // num_heads)
