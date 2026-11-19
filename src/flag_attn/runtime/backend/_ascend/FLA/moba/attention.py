@@ -32,6 +32,12 @@ from flag_attn.FLA.moba.attention import (
     _varlen_attn_fwd_kernel,
 )
 from flag_attn.FLA.moba.routing import cdiv
+from flag_attn.runtime.backend._ascend.FLA.moba.routing import (
+    _MAX_LAUNCH_GRID,
+    _MERGE_ROWS_PER_SLICE,
+    _ROUTED_DESC_SLICE,
+    _VARLEN_PROGRAMS_PER_SLICE,
+)
 
 # ``tl.dot`` needs a 16-wide reduction.  BLOCK_M=BLOCK_N=64 keeps the FP32
 # score tile and both K/V tiles inside the 910B unified buffer with one stage.
@@ -61,6 +67,57 @@ def _attention_launch_config(head_dim: int, device: torch.device):
     return _BLOCK_M_SMALL_D, _BLOCK_N_SMALL_D, block_d, _NUM_WARPS, _NUM_STAGES
 
 
+def _varlen_sequence_plan(cu_seqlens_q, cu_seqlens_k, num_blocks, num_heads):
+    """Return contiguous sequence slices that keep every launch grid legal.
+
+    The shared varlen kernels derive ``(batch, head, block)`` from
+    ``program_id(0)`` and the ``cu_seqlens`` pointers, so the only legal host
+    partition is over the packed sequence axis.  ``None`` means that the
+    original single launch already fits and must be kept untouched (it is the
+    bit-identity baseline).
+
+    Ascend rejects a launch whose grid product exceeds 65535
+    (``Invalid_Argument EE1003: ... coreDim ...``) and reserves a per-program
+    workspace (measured: 56-192 KiB for these kernels), so the slice size is
+    the tighter of the legality limit and ``_VARLEN_PROGRAMS_PER_SLICE``.
+    """
+    num_sequences = cu_seqlens_q.numel() - 1
+    if cu_seqlens_k.numel() - 1 != num_sequences:
+        raise ValueError(
+            "cu_seqlens_q and cu_seqlens_k must describe the same number of sequences, "
+            f"got {num_sequences} and {cu_seqlens_k.numel() - 1}"
+        )
+    programs_per_slice = min(_VARLEN_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID)
+    if num_blocks * num_sequences * num_heads <= programs_per_slice:
+        return None
+    if num_blocks * num_heads > _MAX_LAUNCH_GRID:
+        raise RuntimeError(
+            "a single varlen sequence needs "
+            f"{num_blocks} blocks x {num_heads} heads programs, which exceeds the "
+            f"Ascend grid limit of {_MAX_LAUNCH_GRID}; the shared kernel derives its "
+            "block index from program_id(0) so it cannot be split further"
+        )
+    sequences_per_launch = max(1, programs_per_slice // (num_blocks * num_heads))
+    # A few dozen host integers per oversized call: the packed tensors can only
+    # be sliced with concrete token bounds.
+    q_bounds = cu_seqlens_q.cpu().tolist()
+    k_bounds = cu_seqlens_k.cpu().tolist()
+    plan = []
+    for seq_start in range(0, num_sequences, sequences_per_launch):
+        seq_end = min(seq_start + sequences_per_launch, num_sequences)
+        plan.append(
+            (
+                seq_start,
+                seq_end,
+                q_bounds[seq_start],
+                q_bounds[seq_end],
+                k_bounds[seq_start],
+                k_bounds[seq_end],
+            )
+        )
+    return plan
+
+
 def _triton_varlen_forward(
     q,
     k,
@@ -77,47 +134,60 @@ def _triton_varlen_forward(
     if num_heads % num_kv_heads != 0:
         raise ValueError(f"q heads ({num_heads}) must be divisible by kv heads ({num_kv_heads})")
     group_size = num_heads // num_kv_heads
-    num_sequences = cu_seqlens_q.numel() - 1
     out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
     lse = torch.empty((num_heads, total_q), device=q.device, dtype=torch.float32)
     block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
     num_blocks = cdiv(max_seqlen_q, block_m)
-    grid = (num_blocks * num_sequences * num_heads,)
-    _varlen_attn_fwd_kernel[grid](
-        q,
-        k,
-        v,
-        out,
-        lse,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        lse.stride(0),
-        lse.stride(1),
-        num_heads=num_heads,
-        GROUP_SIZE=group_size,
-        softmax_scale=softmax_scale,
-        HEAD_DIM=head_dim,
-        MAX_SEQLEN_K=max_seqlen_k,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_D=block_d,
-        NUM_BLOCKS=num_blocks,
-        CAUSAL=causal,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    plan = _varlen_sequence_plan(cu_seqlens_q, cu_seqlens_k, num_blocks, num_heads)
+    if plan is None:
+        plan = [(0, cu_seqlens_q.numel() - 1, 0, total_q, 0, k.shape[0])]
+    for seq_start, seq_end, q_start, q_end, k_start, k_end in plan:
+        if q_start == 0 and q_end == total_q and k_start == 0 and k_end == k.shape[0]:
+            q_slice, k_slice, v_slice, out_slice, lse_slice = q, k, v, out, lse
+            cu_q_slice, cu_k_slice = cu_seqlens_q, cu_seqlens_k
+        else:
+            q_slice, k_slice, v_slice = q[q_start:q_end], k[k_start:k_end], v[k_start:k_end]
+            out_slice, lse_slice = out[q_start:q_end], lse[:, q_start:q_end]
+            # Offsets are relative to the packed slice, exactly like a fresh
+            # variable-length problem covering only these sequences.
+            cu_q_slice = cu_seqlens_q[seq_start : seq_end + 1] - q_start
+            cu_k_slice = cu_seqlens_k[seq_start : seq_end + 1] - k_start
+        grid = (num_blocks * (seq_end - seq_start) * num_heads,)
+        _varlen_attn_fwd_kernel[grid](
+            q_slice,
+            k_slice,
+            v_slice,
+            out_slice,
+            lse_slice,
+            cu_q_slice,
+            cu_k_slice,
+            q_slice.stride(0),
+            q_slice.stride(1),
+            q_slice.stride(2),
+            k_slice.stride(0),
+            k_slice.stride(1),
+            k_slice.stride(2),
+            v_slice.stride(0),
+            v_slice.stride(1),
+            v_slice.stride(2),
+            out_slice.stride(0),
+            out_slice.stride(1),
+            out_slice.stride(2),
+            lse_slice.stride(0),
+            lse_slice.stride(1),
+            num_heads=num_heads,
+            GROUP_SIZE=group_size,
+            softmax_scale=softmax_scale,
+            HEAD_DIM=head_dim,
+            MAX_SEQLEN_K=max_seqlen_k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            NUM_BLOCKS=num_blocks,
+            CAUSAL=causal,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
     return out, lse
 
 
@@ -139,78 +209,167 @@ def _triton_varlen_backward(
     causal,
 ):
     _, num_heads, head_dim = q.shape
-    num_sequences = cu_seqlens_q.numel() - 1
     block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
-    common = (q, k, v, out, dout, softmax_lse)
-    strides = (
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        dout.stride(0),
-        dout.stride(1),
-        dout.stride(2),
-        softmax_lse.stride(0),
-        softmax_lse.stride(1),
-    )
+    num_sequences = cu_seqlens_q.numel() - 1
     num_q_blocks = cdiv(max_seqlen_q, block_m)
-    dq_grid = (num_q_blocks * num_sequences * num_heads,)
-    _varlen_attn_bwd_dq_kernel[dq_grid](
-        *common,
-        dq,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        *strides,
-        dq.stride(0),
-        dq.stride(1),
-        dq.stride(2),
-        num_heads=num_heads,
-        softmax_scale=softmax_scale,
-        HEAD_DIM=head_dim,
-        MAX_SEQLEN_K=max_seqlen_k,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_D=block_d,
-        NUM_BLOCKS=num_q_blocks,
-        CAUSAL=causal,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
     num_k_blocks = cdiv(max_seqlen_k, block_n)
-    dkdv_grid = (num_k_blocks * num_sequences * num_heads,)
-    _varlen_attn_bwd_dkdv_kernel[dkdv_grid](
-        *common,
-        dk,
-        dv,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        *strides,
-        dk.stride(0),
-        dk.stride(1),
-        dk.stride(2),
-        dv.stride(0),
-        dv.stride(1),
-        dv.stride(2),
-        num_heads=num_heads,
-        softmax_scale=softmax_scale,
-        HEAD_DIM=head_dim,
-        MAX_SEQLEN_Q=max_seqlen_q,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_D=block_d,
-        NUM_BLOCKS=num_k_blocks,
-        CAUSAL=causal,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    dq_plan = _varlen_sequence_plan(cu_seqlens_q, cu_seqlens_k, num_q_blocks, num_heads)
+    dkdv_plan = _varlen_sequence_plan(cu_seqlens_q, cu_seqlens_k, num_k_blocks, num_heads)
+    if dq_plan is None:
+        dq_plan = [(0, num_sequences, 0, q.shape[0], 0, k.shape[0])]
+    if dkdv_plan is None:
+        dkdv_plan = [(0, num_sequences, 0, q.shape[0], 0, k.shape[0])]
+
+    def _slices(seq_start, seq_end, q_start, q_end, k_start, k_end):
+        if q_start == 0 and q_end == q.shape[0] and k_start == 0 and k_end == k.shape[0]:
+            return (
+                q,
+                k,
+                v,
+                out,
+                dout,
+                softmax_lse,
+                dq,
+                dk,
+                dv,
+                cu_seqlens_q,
+                cu_seqlens_k,
+            )
+        # Every packed tensor is sliced along its own token axis, so the views
+        # keep the caller's strides and the kernels' offsets stay local.
+        return (
+            q[q_start:q_end],
+            k[k_start:k_end],
+            v[k_start:k_end],
+            out[q_start:q_end],
+            dout[q_start:q_end],
+            softmax_lse[:, q_start:q_end],
+            dq[q_start:q_end],
+            dk[k_start:k_end],
+            dv[k_start:k_end],
+            cu_seqlens_q[seq_start : seq_end + 1] - q_start,
+            cu_seqlens_k[seq_start : seq_end + 1] - k_start,
+        )
+
+    for seq_start, seq_end, q_start, q_end, k_start, k_end in dq_plan:
+        (
+            q_s,
+            k_s,
+            v_s,
+            out_s,
+            dout_s,
+            lse_s,
+            dq_s,
+            _,
+            _,
+            cu_q_s,
+            cu_k_s,
+        ) = _slices(seq_start, seq_end, q_start, q_end, k_start, k_end)
+        grid = (num_q_blocks * (seq_end - seq_start) * num_heads,)
+        _varlen_attn_bwd_dq_kernel[grid](
+            q_s,
+            k_s,
+            v_s,
+            out_s,
+            dout_s,
+            lse_s,
+            dq_s,
+            cu_q_s,
+            cu_k_s,
+            q_s.stride(0),
+            q_s.stride(1),
+            q_s.stride(2),
+            k_s.stride(0),
+            k_s.stride(1),
+            k_s.stride(2),
+            v_s.stride(0),
+            v_s.stride(1),
+            v_s.stride(2),
+            out_s.stride(0),
+            out_s.stride(1),
+            out_s.stride(2),
+            dout_s.stride(0),
+            dout_s.stride(1),
+            dout_s.stride(2),
+            lse_s.stride(0),
+            lse_s.stride(1),
+            dq_s.stride(0),
+            dq_s.stride(1),
+            dq_s.stride(2),
+            num_heads=num_heads,
+            softmax_scale=softmax_scale,
+            HEAD_DIM=head_dim,
+            MAX_SEQLEN_K=max_seqlen_k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            NUM_BLOCKS=num_q_blocks,
+            CAUSAL=causal,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+
+    for seq_start, seq_end, q_start, q_end, k_start, k_end in dkdv_plan:
+        (
+            q_s,
+            k_s,
+            v_s,
+            out_s,
+            dout_s,
+            lse_s,
+            _,
+            dk_s,
+            dv_s,
+            cu_q_s,
+            cu_k_s,
+        ) = _slices(seq_start, seq_end, q_start, q_end, k_start, k_end)
+        grid = (num_k_blocks * (seq_end - seq_start) * num_heads,)
+        _varlen_attn_bwd_dkdv_kernel[grid](
+            q_s,
+            k_s,
+            v_s,
+            out_s,
+            dout_s,
+            lse_s,
+            dk_s,
+            dv_s,
+            cu_q_s,
+            cu_k_s,
+            q_s.stride(0),
+            q_s.stride(1),
+            q_s.stride(2),
+            k_s.stride(0),
+            k_s.stride(1),
+            k_s.stride(2),
+            v_s.stride(0),
+            v_s.stride(1),
+            v_s.stride(2),
+            out_s.stride(0),
+            out_s.stride(1),
+            out_s.stride(2),
+            dout_s.stride(0),
+            dout_s.stride(1),
+            dout_s.stride(2),
+            lse_s.stride(0),
+            lse_s.stride(1),
+            dk_s.stride(0),
+            dk_s.stride(1),
+            dk_s.stride(2),
+            dv_s.stride(0),
+            dv_s.stride(1),
+            dv_s.stride(2),
+            num_heads=num_heads,
+            softmax_scale=softmax_scale,
+            HEAD_DIM=head_dim,
+            MAX_SEQLEN_Q=max_seqlen_q,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            NUM_BLOCKS=num_k_blocks,
+            CAUSAL=causal,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
 
 
 def _routed_sparse_attention_triton(
@@ -232,40 +391,47 @@ def _routed_sparse_attention_triton(
     block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
     route_out = torch.empty((query_indices.numel(), head_dim), device=q.device, dtype=q.dtype)
     route_lse = torch.empty((query_indices.numel(),), device=q.device, dtype=torch.float32)
-    _routed_gqa_attn_fwd_kernel[(descriptor_experts.numel(),)](
-        q,
-        k,
-        v,
-        query_indices,
-        expert_offsets,
-        descriptor_experts,
-        descriptor_starts,
-        cu_seqlens,
-        route_out,
-        route_lse,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
-        route_out.stride(0),
-        route_out.stride(1),
-        q.shape[-1] ** -0.5,
-        NUM_Q_HEADS=num_q_heads,
-        GROUP_SIZE=group_size,
-        MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
-        CHUNK_SIZE=chunk_size,
-        HEAD_DIM=head_dim,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_D=block_d,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    num_descriptors = descriptor_experts.numel()
+    # Each program owns exactly one descriptor and writes disjoint route rows,
+    # so contiguous descriptor slices are independent launches.  The slice also
+    # bounds the per-program workspace (240 KiB) to ~1.9 GiB per launch.
+    descriptor_slice = min(_ROUTED_DESC_SLICE, _MAX_LAUNCH_GRID)
+    for descriptor_start in range(0, num_descriptors, descriptor_slice):
+        descriptor_end = min(descriptor_start + descriptor_slice, num_descriptors)
+        _routed_gqa_attn_fwd_kernel[(descriptor_end - descriptor_start,)](
+            q,
+            k,
+            v,
+            query_indices,
+            expert_offsets,
+            descriptor_experts[descriptor_start:descriptor_end],
+            descriptor_starts[descriptor_start:descriptor_end],
+            cu_seqlens,
+            route_out,
+            route_lse,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            v.stride(0),
+            v.stride(1),
+            v.stride(2),
+            route_out.stride(0),
+            route_out.stride(1),
+            q.shape[-1] ** -0.5,
+            NUM_Q_HEADS=num_q_heads,
+            GROUP_SIZE=group_size,
+            MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
+            CHUNK_SIZE=chunk_size,
+            HEAD_DIM=head_dim,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
     return route_out, route_lse
 
 
@@ -373,15 +539,15 @@ def _fused_merge_softmax_triton(
     ``tl.where(mask, positions, 0)`` scalar materialization, and its autotune
     key issues CUDA capability queries.
     """
-    from flag_attn.FLA.moba.routing import _copy_triton
-
     num_rows, head_dim = self_out.shape
     topk = route_positions.shape[0]
     if topk == 0 or moba_out.numel() == 0:
+        # A vendor copy avoids a Triton copy grid (which itself exceeds
+        # the 65535-program launch limit at long sequences).
         if final_out.data_ptr() != self_out.data_ptr():
-            _copy_triton(self_out, final_out)
+            final_out.copy_(self_out)
         if final_lse.data_ptr() != self_lse.data_ptr():
-            _copy_triton(self_lse, final_lse)
+            final_lse.copy_(self_lse)
         return
 
     rows, block_d, num_tiles, grid = _merge_launch_config(num_rows, head_dim)

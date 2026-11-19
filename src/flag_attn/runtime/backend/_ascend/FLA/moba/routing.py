@@ -28,10 +28,14 @@ import triton.language as tl
 
 from flag_attn.FLA.moba.routing import (
     _build_dense_chunk_metadata_triton,
-    _expand_kv_heads_triton,
-    _gather_moba_backward_inputs_triton,
-    _gather_moba_kv_triton,
+    _chunk_mean_kernel,
+    _dense_chunk_mean_kernel,
+    _expand_kv_heads_kernel,
+    _gather_moba_backward_inputs_kernel,
+    _gather_moba_kv_kernel,
     _linear_offsets_triton,
+    _reduce_expanded_kv_grads_kernel,
+    _scatter_moba_kv_grads_kernel,
     _target_chunk_bounds_triton,
     _validated_chunk_metadata,
     calc_chunks,
@@ -40,6 +44,53 @@ from flag_attn.FLA.moba.routing import (
 
 _NEGATIVE_SENTINEL = -3.0e38
 _INT_MAX = 0x7FFFFFFF
+
+# Ascend rejects any launch whose grid product exceeds this value
+# (``Invalid_Argument EE1003 ... value N for parameter coreDim is invalid``).
+# The limit applies to the product of every grid dimension, so a 1-D grid may
+# have at most ``_MAX_LAUNCH_GRID`` programs.
+_MAX_LAUNCH_GRID = 65535
+
+# Triton-Ascend also reserves a per-program workspace when a kernel launches,
+# so a legal grid can still exhaust device memory.  The costs below were
+# measured on this 910B by launching each kernel with grids of 1024..8192 and
+# dividing the ``torch.npu.max_memory_allocated()`` delta by the grid
+# (BLOCK_M=64, BLOCK_N=64, BLOCK_D=128, CHUNK_SIZE=128; the deltas were exactly
+# linear in the grid):
+#     _varlen_attn_fwd_kernel          56 KiB
+#     _varlen_attn_bwd_dq_kernel      192 KiB
+#     _varlen_attn_bwd_dkdv_kernel     80 KiB
+#     _routed_gqa_attn_fwd_kernel     240 KiB
+#     _chunk_topk_*_streaming_kernel    8 KiB
+#     all load/store-only kernels       0 KiB
+# Slices are therefore capped by a workspace budget as well as by legality.
+_WORKSPACE_BUDGET_BYTES = 2 * 1024**3
+
+
+def _workspace_programs(per_program_bytes: int) -> int:
+    """Largest slice that keeps one launch's reserved workspace in budget."""
+    return max(1, _WORKSPACE_BUDGET_BYTES // max(1, per_program_bytes))
+
+
+# 8192 descriptors x 240 KiB ~= 1.9 GiB per launch.  Before slicing, a
+# 16384-token call (30720 descriptors) reserved ~8 GB for this kernel alone.
+_ROUTED_DESC_SLICE = 8192
+# 4096 programs: 224 MiB (fwd, 56 KiB/program), 768 MiB (dq, 192 KiB/program),
+# 320 MiB (dkdv, 80 KiB/program).
+_VARLEN_PROGRAMS_PER_SLICE = 4096
+# 8 KiB/program (measured at 1024 and 2048 chunk tiles, so the static chunk
+# scan does not grow the workspace), but one launch is also bounded by the
+# AICore watchdog: measured 0.92 s at 8192 programs, 1.84 s at 16384 and a
+# timeout at 65520 (D=128, 1024 chunks), so slice well below the legality cap.
+_TOPK_PROGRAMS_PER_SLICE = 8192
+# Load/store-only kernels reserve no workspace: legality-bound.
+_MERGE_ROWS_PER_SLICE = min(_MAX_LAUNCH_GRID, _workspace_programs(0))
+# Measured 0 KiB/program (loads/stores only, disjoint rows), but keep every
+# gather/scatter launch at 8192 programs so one launch stays short.
+_GATHER_ROWS_PER_SLICE = 8192
+_CHUNK_MEAN_PROGRAMS_PER_SLICE = min(_MAX_LAUNCH_GRID, _workspace_programs(0))
+_GATHER_KV_ROWS_PER_SLICE = 8192
+_EXPAND_PROGRAMS_PER_SLICE = min(_MAX_LAUNCH_GRID, _workspace_programs(0))
 
 
 @triton.jit
@@ -119,11 +170,13 @@ def _chunk_topk_batched_streaming_kernel(
     BLOCK_TOK: tl.constexpr,
     BLOCK_CHUNK: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    pid_tok_offset,
+    batch_offset,
 ):
     """Dense-slot streaming top-k for the inference path (no host readback)."""
-    pid_tok = tl.program_id(0)
+    pid_tok = tl.program_id(0) + pid_tok_offset
     pid_head = tl.program_id(1)
-    batch = tl.program_id(2)
+    batch = tl.program_id(2) + batch_offset
     if pid_head >= num_heads:
         return
 
@@ -264,35 +317,50 @@ def _compute_selected_chunks_batched_streaming_triton(
     # 32-token tile is the widest that fits the 910B unified buffer at K=8.
     block_tok = 32 if block_topk <= 16 else 16
     block_d = max(16, triton.next_power_of_2(head_dim))
-    grid = (cdiv(max_seqlen, block_tok), num_heads, batch_size)
-    _chunk_topk_batched_streaming_kernel[grid](
-        q,
-        chunk_means,
-        chunk_end,
-        cu_seqlens,
-        selected_chunks,
-        num_heads,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        chunk_means.stride(0),
-        chunk_means.stride(1),
-        chunk_means.stride(2),
-        selected_chunks.stride(0),
-        selected_chunks.stride(1),
-        selected_chunks.stride(2),
-        HEAD_DIM=head_dim,
-        GROUP_SIZE=num_heads // num_kv_heads,
-        MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
-        CHUNK_SIZE=chunk_size if chunk_size is not None else 0,
-        TOPK=topk,
-        BLOCK_TOPK=block_topk,
-        BLOCK_TOK=block_tok,
-        BLOCK_CHUNK=block_chunk,
-        BLOCK_D=block_d,
-        num_warps=4,
-        num_stages=1,
+    num_token_blocks = cdiv(max_seqlen, block_tok)
+    # ``batch`` selects dense chunk slots, so it stays a global index via
+    # ``batch_offset``: both grid dimensions can then be partitioned.
+    budget = min(_TOPK_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID)
+    batches_per_launch = max(1, budget // max(1, num_heads))
+    blocks_per_launch = max(
+        1,
+        budget // (num_heads * min(batch_size, batches_per_launch)),
     )
+    for batch_start in range(0, batch_size, batches_per_launch):
+        batch_end = min(batch_start + batches_per_launch, batch_size)
+        for block_start in range(0, num_token_blocks, blocks_per_launch):
+            block_end = min(block_start + blocks_per_launch, num_token_blocks)
+            grid = (block_end - block_start, num_heads, batch_end - batch_start)
+            _chunk_topk_batched_streaming_kernel[grid](
+                q,
+                chunk_means,
+                chunk_end,
+                cu_seqlens,
+                selected_chunks,
+                num_heads,
+                q.stride(0),
+                q.stride(1),
+                q.stride(2),
+                chunk_means.stride(0),
+                chunk_means.stride(1),
+                chunk_means.stride(2),
+                selected_chunks.stride(0),
+                selected_chunks.stride(1),
+                selected_chunks.stride(2),
+                HEAD_DIM=head_dim,
+                GROUP_SIZE=num_heads // num_kv_heads,
+                MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
+                CHUNK_SIZE=chunk_size if chunk_size is not None else 0,
+                TOPK=topk,
+                BLOCK_TOPK=block_topk,
+                BLOCK_TOK=block_tok,
+                BLOCK_CHUNK=block_chunk,
+                BLOCK_D=block_d,
+                pid_tok_offset=block_start,
+                batch_offset=batch_start,
+                num_warps=4,
+                num_stages=1,
+            )
     return selected_chunks
 
 
@@ -322,9 +390,10 @@ def _chunk_topk_streaming_kernel(
     BLOCK_TOK: tl.constexpr,
     BLOCK_CHUNK: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    pid_tok_offset,
 ):
     """Streaming top-k over compacted training chunks."""
-    pid_tok = tl.program_id(0)
+    pid_tok = tl.program_id(0) + pid_tok_offset
     pid_head = tl.program_id(1)
     if pid_head >= num_heads:
         return
@@ -480,35 +549,41 @@ def _compute_selected_chunks_streaming_triton(
     block_chunk = 32
     block_tok = 32 if block_topk <= 16 else 16
     block_d = max(16, triton.next_power_of_2(head_dim))
-    grid = (cdiv(q.shape[0], block_tok), num_heads)
-    _chunk_topk_streaming_kernel[grid](
-        q,
-        chunk_means,
-        chunk_end,
-        batch_end,
-        selected_chunks,
-        num_heads,
-        q.shape[0],
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        chunk_means.stride(0),
-        chunk_means.stride(1),
-        chunk_means.stride(2),
-        selected_chunks.stride(0),
-        selected_chunks.stride(1),
-        selected_chunks.stride(2),
-        HEAD_DIM=head_dim,
-        GROUP_SIZE=num_heads // num_kv_heads,
-        NUM_CHUNKS=num_chunks,
-        TOPK=topk,
-        BLOCK_TOPK=block_topk,
-        BLOCK_TOK=block_tok,
-        BLOCK_CHUNK=block_chunk,
-        BLOCK_D=block_d,
-        num_warps=4,
-        num_stages=1,
-    )
+    num_token_blocks = cdiv(q.shape[0], block_tok)
+    # Token blocks are independent, so the launch axis can be partitioned.
+    blocks_per_launch = max(1, min(_TOPK_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID) // num_heads)
+    for block_start in range(0, num_token_blocks, blocks_per_launch):
+        block_end = min(block_start + blocks_per_launch, num_token_blocks)
+        grid = (block_end - block_start, num_heads)
+        _chunk_topk_streaming_kernel[grid](
+            q,
+            chunk_means,
+            chunk_end,
+            batch_end,
+            selected_chunks,
+            num_heads,
+            q.shape[0],
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            chunk_means.stride(0),
+            chunk_means.stride(1),
+            chunk_means.stride(2),
+            selected_chunks.stride(0),
+            selected_chunks.stride(1),
+            selected_chunks.stride(2),
+            HEAD_DIM=head_dim,
+            GROUP_SIZE=num_heads // num_kv_heads,
+            NUM_CHUNKS=num_chunks,
+            TOPK=topk,
+            BLOCK_TOPK=block_topk,
+            BLOCK_TOK=block_tok,
+            BLOCK_CHUNK=block_chunk,
+            BLOCK_D=block_d,
+            pid_tok_offset=block_start,
+            num_warps=4,
+            num_stages=1,
+        )
     return selected_chunks
 
 
@@ -618,18 +693,21 @@ def _compact_routes_int64(selected_chunks: torch.Tensor, num_chunks: int, num_he
     experts = torch.where(valid, flat.to(torch.int64) * num_heads + heads, num_experts)
 
     order = torch.argsort(experts * num_slots + slots)
-    sorted_experts = experts.index_select(0, order)
     positions_of_slot = torch.empty_like(slots)
     positions_of_slot.scatter_(0, order, slots)
 
     query_indices = (tokens.index_select(0, order) * num_heads + heads.index_select(0, order)).to(torch.int32)
 
-    route_positions = torch.full((num_slots,), -1, device=device, dtype=torch.int32)
-    route_positions[valid] = positions_of_slot[valid].to(torch.int32)
+    # Boolean-mask indexing (``t[pos] = ...``, ``t[mask]``) lowers to
+    # aclnnNonzeroV2, which times out on device for the multi-million-element
+    # route tensors of long sequences; select elementwise instead.
+    route_positions = torch.where(valid, positions_of_slot, torch.full_like(slots, -1)).to(torch.int32)
     route_positions = route_positions.view(topk, seqlen, num_heads).reshape(topk, seqlen * num_heads)
 
-    valid_experts = sorted_experts[sorted_experts < num_experts]
-    expert_counts = torch.bincount(valid_experts, minlength=num_experts).to(torch.int32)
+    # Invalid routes were assigned expert id ``num_experts`` above, so counting
+    # over one extra bucket and dropping it equals gathering the valid ids,
+    # without a nonzero.
+    expert_counts = torch.bincount(experts, minlength=num_experts + 1)[:num_experts].to(torch.int32)
     expert_offsets = torch.cat(
         (torch.zeros(1, device=device, dtype=torch.int32), expert_counts.cumsum(0, dtype=torch.int32))
     )
@@ -794,8 +872,6 @@ def _compute_chunk_means_triton(
     turns into an over-sized unified buffer for strided inputs. A single stage
     keeps the same arithmetic with a discrete-program footprint.
     """
-    from flag_attn.FLA.moba.routing import _chunk_mean_kernel
-
     num_chunks = filtered_chunk_indices.numel()
     _, num_heads, head_dim = k.shape
     if num_chunks == 0:
@@ -803,26 +879,33 @@ def _compute_chunk_means_triton(
     chunk_means = torch.empty((num_chunks, num_heads, head_dim), device=k.device, dtype=k.dtype)
     block_tok = min(64, triton.next_power_of_2(chunk_size))
     block_d = max(16, triton.next_power_of_2(head_dim))
-    _chunk_mean_kernel[(num_chunks, num_heads)](
-        k,
-        cu_chunk,
-        filtered_chunk_indices,
-        chunk_means,
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        chunk_means.stride(0),
-        chunk_means.stride(1),
-        chunk_means.stride(2),
-        num_chunks,
-        num_heads,
-        CHUNK_SIZE=chunk_size,
-        HEAD_DIM=head_dim,
-        BLOCK_TOK=block_tok,
-        BLOCK_D=block_d,
-        num_warps=4 if block_d >= 64 else 2,
-        num_stages=1,
+    # The kernel indexes the source chunk and the output by its local program
+    # id, so both are sliced together.
+    chunks_per_launch = max(
+        1, min(_CHUNK_MEAN_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID) // num_heads
     )
+    for chunk_start in range(0, num_chunks, chunks_per_launch):
+        chunk_end = min(chunk_start + chunks_per_launch, num_chunks)
+        _chunk_mean_kernel[(chunk_end - chunk_start, num_heads)](
+            k,
+            cu_chunk,
+            filtered_chunk_indices[chunk_start:chunk_end],
+            chunk_means[chunk_start:chunk_end],
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            chunk_means.stride(0),
+            chunk_means.stride(1),
+            chunk_means.stride(2),
+            chunk_end - chunk_start,
+            num_heads,
+            CHUNK_SIZE=chunk_size,
+            HEAD_DIM=head_dim,
+            BLOCK_TOK=block_tok,
+            BLOCK_D=block_d,
+            num_warps=4 if block_d >= 64 else 2,
+            num_stages=1,
+        )
     return chunk_means
 
 
@@ -833,8 +916,6 @@ def _compute_dense_chunk_means_triton(
     chunk_size: int,
 ) -> torch.Tensor:
     """Ascend launch policy for the dense-slot key-mean kernel."""
-    from flag_attn.FLA.moba.routing import _dense_chunk_mean_kernel
-
     num_chunk_slots = valid_historical.numel()
     _, num_kv_heads, head_dim = k.shape
     chunk_means = torch.empty(
@@ -842,27 +923,280 @@ def _compute_dense_chunk_means_triton(
     )
     block_tok = min(64, triton.next_power_of_2(chunk_size))
     block_d = max(16, triton.next_power_of_2(head_dim))
-    _dense_chunk_mean_kernel[(num_chunk_slots, num_kv_heads)](
-        k,
-        cu_chunk,
-        valid_historical,
-        chunk_means,
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        chunk_means.stride(0),
-        chunk_means.stride(1),
-        chunk_means.stride(2),
-        num_chunk_slots,
-        num_kv_heads,
-        CHUNK_SIZE=chunk_size,
-        HEAD_DIM=head_dim,
-        BLOCK_TOK=block_tok,
-        BLOCK_D=block_d,
-        num_warps=4 if block_d >= 64 else 2,
-        num_stages=1,
+    slots_per_launch = max(
+        1, min(_CHUNK_MEAN_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID) // num_kv_heads
     )
+    for slot_start in range(0, num_chunk_slots, slots_per_launch):
+        slot_end = min(slot_start + slots_per_launch, num_chunk_slots)
+        _dense_chunk_mean_kernel[(slot_end - slot_start, num_kv_heads)](
+            k,
+            cu_chunk[slot_start:slot_end],
+            valid_historical[slot_start:slot_end],
+            chunk_means[slot_start:slot_end],
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            chunk_means.stride(0),
+            chunk_means.stride(1),
+            chunk_means.stride(2),
+            slot_end - slot_start,
+            num_kv_heads,
+            CHUNK_SIZE=chunk_size,
+            HEAD_DIM=head_dim,
+            BLOCK_TOK=block_tok,
+            BLOCK_D=block_d,
+            num_warps=4 if block_d >= 64 else 2,
+            num_stages=1,
+        )
     return chunk_means
+
+
+def _gather_moba_backward_inputs_triton(
+    d_output: torch.Tensor,
+    output: torch.Tensor,
+    mixed_attn_vlse_flat: torch.Tensor,
+    moba_indices: torch.Tensor,
+    gathered_d_output: torch.Tensor,
+    gathered_output: torch.Tensor,
+    gathered_lse: torch.Tensor,
+) -> None:
+    """Row-chunked launch of the shared backward-input gather kernel.
+
+    The kernel reads ``indices[pid]`` and writes row ``pid`` of every gathered
+    tensor, so contiguous row slices are independent launches.
+    """
+    num_indices = moba_indices.numel()
+    if num_indices == 0:
+        return
+    head_dim = d_output.shape[2]
+    block_d = min(128, triton.next_power_of_2(head_dim))
+    rows_per_launch = min(_GATHER_ROWS_PER_SLICE, _MAX_LAUNCH_GRID)
+    for row_start in range(0, num_indices, rows_per_launch):
+        row_end = min(row_start + rows_per_launch, num_indices)
+        _gather_moba_backward_inputs_kernel[(row_end - row_start,)](
+            d_output,
+            output,
+            mixed_attn_vlse_flat,
+            moba_indices[row_start:row_end],
+            gathered_d_output[row_start:row_end],
+            gathered_output[row_start:row_end],
+            gathered_lse[row_start:row_end],
+            row_end - row_start,
+            head_dim,
+            d_output.stride(0),
+            d_output.stride(1),
+            d_output.stride(2),
+            output.stride(0),
+            output.stride(1),
+            output.stride(2),
+            gathered_d_output.stride(0),
+            gathered_d_output.stride(1),
+            gathered_output.stride(0),
+            gathered_output.stride(1),
+            mixed_attn_vlse_flat.stride(0),
+            mixed_attn_vlse_flat.stride(1),
+            num_heads=mixed_attn_vlse_flat.shape[0],
+            BLOCK_D=block_d,
+        )
+
+
+class _ExpandKVHeadsNpu(torch.autograd.Function):
+    """GQA head expansion with a legal token-chunked launch grid.
+
+    The shared kernels map ``program_id(0)`` to a token, so token slices of the
+    packed tensors are independent launches.
+    """
+
+    @staticmethod
+    def forward(ctx, k, v, num_q_heads):
+        total_tokens, num_kv_heads, head_dim = k.shape
+        group_size = num_q_heads // num_kv_heads
+        expanded_k = torch.empty((total_tokens, num_q_heads, head_dim), device=k.device, dtype=k.dtype)
+        expanded_v = torch.empty_like(expanded_k)
+        block_d = max(16, triton.next_power_of_2(head_dim))
+        tokens_per_launch = max(
+            1, min(_EXPAND_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID) // num_q_heads
+        )
+        for token_start in range(0, total_tokens, tokens_per_launch):
+            token_end = min(token_start + tokens_per_launch, total_tokens)
+            k_slice, v_slice = k[token_start:token_end], v[token_start:token_end]
+            ek_slice = expanded_k[token_start:token_end]
+            ev_slice = expanded_v[token_start:token_end]
+            _expand_kv_heads_kernel[(token_end - token_start, num_q_heads)](
+                k_slice,
+                v_slice,
+                ek_slice,
+                ev_slice,
+                token_end - token_start,
+                k_slice.stride(0),
+                k_slice.stride(1),
+                k_slice.stride(2),
+                v_slice.stride(0),
+                v_slice.stride(1),
+                v_slice.stride(2),
+                ek_slice.stride(0),
+                ek_slice.stride(1),
+                ek_slice.stride(2),
+                ev_slice.stride(0),
+                ev_slice.stride(1),
+                ev_slice.stride(2),
+                NUM_Q_HEADS=num_q_heads,
+                GROUP_SIZE=group_size,
+                HEAD_DIM=head_dim,
+                BLOCK_D=block_d,
+            )
+        ctx.input_shape = k.shape
+        ctx.num_q_heads = num_q_heads
+        return expanded_k, expanded_v
+
+    @staticmethod
+    def backward(ctx, d_expanded_k, d_expanded_v):
+        total_tokens, num_kv_heads, head_dim = ctx.input_shape
+        dk = torch.zeros(ctx.input_shape, device=d_expanded_k.device, dtype=d_expanded_k.dtype)
+        dv = torch.zeros(ctx.input_shape, device=d_expanded_v.device, dtype=d_expanded_v.dtype)
+        block_d = max(16, triton.next_power_of_2(head_dim))
+        tokens_per_launch = max(
+            1, min(_EXPAND_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID) // num_kv_heads
+        )
+        for token_start in range(0, total_tokens, tokens_per_launch):
+            token_end = min(token_start + tokens_per_launch, total_tokens)
+            dek_slice = d_expanded_k[token_start:token_end]
+            dev_slice = d_expanded_v[token_start:token_end]
+            dk_slice, dv_slice = dk[token_start:token_end], dv[token_start:token_end]
+            _reduce_expanded_kv_grads_kernel[(token_end - token_start, num_kv_heads)](
+                dek_slice,
+                dev_slice,
+                dk_slice,
+                dv_slice,
+                token_end - token_start,
+                dek_slice.stride(0),
+                dek_slice.stride(1),
+                dek_slice.stride(2),
+                dev_slice.stride(0),
+                dev_slice.stride(1),
+                dev_slice.stride(2),
+                dk_slice.stride(0),
+                dk_slice.stride(1),
+                dk_slice.stride(2),
+                dv_slice.stride(0),
+                dv_slice.stride(1),
+                dv_slice.stride(2),
+                NUM_KV_HEADS=num_kv_heads,
+                GROUP_SIZE=ctx.num_q_heads // num_kv_heads,
+                HEAD_DIM=head_dim,
+                BLOCK_D=block_d,
+            )
+        return dk, dv, None
+
+
+def _expand_kv_heads_triton(k, v, num_q_heads):
+    if k.shape[1] == num_q_heads:
+        return k, v
+    return _ExpandKVHeadsNpu.apply(k, v, num_q_heads)
+
+
+class _GatherMobaKVNpu(torch.autograd.Function):
+    """Gather per-target-chunk K/V with a legal launch grid.
+
+    Rows are laid out as ``(target_chunk, head, chunk_token)``, so slices of
+    whole target chunks are contiguous in both the source and destination
+    tensors and can be launched independently.
+    """
+
+    @staticmethod
+    def _chunks_per_launch(num_heads: int, chunk_size: int) -> int:
+        rows_per_chunk = num_heads * chunk_size
+        # A single target chunk cannot be split (its rows are one contiguous
+        # block in source and destination), so only the legality limit applies.
+        if rows_per_chunk > _MAX_LAUNCH_GRID:
+            raise RuntimeError(
+                f"a single MoBA target chunk spans {rows_per_chunk} rows "
+                f"({num_heads} heads x {chunk_size} tokens), which exceeds the "
+                f"Ascend grid limit of {_MAX_LAUNCH_GRID}"
+            )
+        return max(1, min(_GATHER_KV_ROWS_PER_SLICE, _MAX_LAUNCH_GRID) // rows_per_chunk)
+
+    @staticmethod
+    def forward(ctx, k, v, cu_chunk, filtered_chunk_indices, chunk_size):
+        total_tokens, num_heads, head_dim = k.shape
+        num_chunks = filtered_chunk_indices.numel()
+        num_rows = num_chunks * num_heads * chunk_size
+        moba_kv = torch.empty((num_rows, 2, 1, head_dim), device=k.device, dtype=k.dtype)
+        block_d = max(16, triton.next_power_of_2(head_dim))
+        rows_per_chunk = num_heads * chunk_size
+        chunks_per_launch = _GatherMobaKVNpu._chunks_per_launch(num_heads, chunk_size)
+        for chunk_start in range(0, num_chunks, chunks_per_launch):
+            chunk_end = min(chunk_start + chunks_per_launch, num_chunks)
+            row_start = chunk_start * rows_per_chunk
+            row_end = chunk_end * rows_per_chunk
+            moba_kv_slice = moba_kv[row_start:row_end]
+            _gather_moba_kv_kernel[(row_end - row_start,)](
+                k,
+                v,
+                cu_chunk,
+                filtered_chunk_indices[chunk_start:chunk_end],
+                moba_kv_slice,
+                row_end - row_start,
+                k.stride(0),
+                k.stride(1),
+                k.stride(2),
+                v.stride(0),
+                v.stride(1),
+                v.stride(2),
+                moba_kv_slice.stride(0),
+                moba_kv_slice.stride(1),
+                moba_kv_slice.stride(3),
+                NUM_HEADS=num_heads,
+                CHUNK_SIZE=chunk_size,
+                HEAD_DIM=head_dim,
+                BLOCK_D=block_d,
+            )
+        ctx.save_for_backward(cu_chunk, filtered_chunk_indices)
+        ctx.input_shape = (total_tokens, num_heads, head_dim)
+        ctx.chunk_size = chunk_size
+        return moba_kv
+
+    @staticmethod
+    def backward(ctx, dmoba_kv):
+        cu_chunk, filtered_chunk_indices = ctx.saved_tensors
+        total_tokens, num_heads, head_dim = ctx.input_shape
+        dk = torch.zeros(ctx.input_shape, device=dmoba_kv.device, dtype=dmoba_kv.dtype)
+        dv = torch.zeros(ctx.input_shape, device=dmoba_kv.device, dtype=dmoba_kv.dtype)
+        num_rows = dmoba_kv.shape[0]
+        block_d = max(16, triton.next_power_of_2(head_dim))
+        rows_per_chunk = num_heads * ctx.chunk_size
+        chunks_per_launch = _GatherMobaKVNpu._chunks_per_launch(num_heads, ctx.chunk_size)
+        for chunk_start in range(0, filtered_chunk_indices.numel(), chunks_per_launch):
+            chunk_end = min(chunk_start + chunks_per_launch, filtered_chunk_indices.numel())
+            row_start = chunk_start * rows_per_chunk
+            row_end = min(chunk_end * rows_per_chunk, num_rows)
+            dmoba_slice = dmoba_kv[row_start:row_end]
+            _scatter_moba_kv_grads_kernel[(row_end - row_start,)](
+                dmoba_slice,
+                cu_chunk,
+                filtered_chunk_indices[chunk_start:chunk_end],
+                dk,
+                dv,
+                row_end - row_start,
+                dmoba_slice.stride(0),
+                dmoba_slice.stride(1),
+                dmoba_slice.stride(3),
+                dk.stride(0),
+                dk.stride(1),
+                dk.stride(2),
+                dv.stride(0),
+                dv.stride(1),
+                dv.stride(2),
+                NUM_HEADS=num_heads,
+                CHUNK_SIZE=ctx.chunk_size,
+                HEAD_DIM=head_dim,
+                BLOCK_D=block_d,
+            )
+        return dk, dv, None, None, None
+
+
+def _gather_moba_kv_triton(k, v, cu_chunk, filtered_chunk_indices, chunk_size):
+    return _GatherMobaKVNpu.apply(k, v, cu_chunk, filtered_chunk_indices, chunk_size)
 
 
 __all__ = [
