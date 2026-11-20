@@ -415,13 +415,14 @@ def _routed_sparse_attention_triton(
     num_descriptors = descriptor_experts.numel()
     # Each program owns exactly one descriptor and writes disjoint route rows,
     # so contiguous descriptor slices are independent launches.  The slice
-    # bounds the reserved workspace (measured 480 KiB/program after the
-    # 128-row retile) and the launch count: a fixed 8192-program slice reserved
-    # 3.9 GB at 8192 tokens for a 7680-descriptor call and owned the peak there.
-    # Capping the slice at an eighth of the work keeps the launch count near the
-    # per-pass minimum while short sequences reserve ~0.46 GB instead (measured
-    # peak 1.39 -> 0.86 GB at 8192 tokens, no latency change); long sequences
-    # keep their existing 8192-program slices.
+    # bounds the reserved workspace (~490 KiB/program after the 128-row retile)
+    # and the launch count: the 8192-program slice used before K10-4 would have
+    # reserved 3.9 GB at 8192 tokens and owned the peak there.  The shipped rule
+    # is `min(_ROUTED_DESC_SLICE, cdiv(descriptors, 8))`, which is 1024
+    # programs (8 launches) at 8192 tokens and reserves ~0.5 GB instead
+    # (measured peak 1.39 -> 0.89 GB, no latency change); at 524288 tokens the
+    # 2048-program cap applies, so a full pass of 196608 descriptors is 96
+    # launches.
     descriptor_slice = min(
         _ROUTED_DESC_SLICE,
         _MAX_LAUNCH_GRID,
