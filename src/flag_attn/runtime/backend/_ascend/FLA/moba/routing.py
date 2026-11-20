@@ -172,6 +172,247 @@ def _rank_candidates(scores, lane, id_base, keep_scores, keep_ids, BLOCK_K: tl.c
 
 
 @triton.jit
+def _rank_candidates_by_id(scores, ids, BLOCK_TOK: tl.constexpr, BLOCK_K: tl.constexpr):
+    """Top-BLOCK_K of a candidate tile, ordered by (score desc, id asc).
+
+    Same rank-by-rank chain as ``_rank_candidates`` but the tie-break key is the
+    candidate chunk id itself, because a gathered candidate array is no longer
+    ordered by chunk id (each tile contributes its own score-ranked list).
+    """
+    slots = tl.arange(0, BLOCK_K)
+    keep_scores = tl.full([BLOCK_TOK, BLOCK_K], -3.0e38, dtype=tl.float32)
+    keep_ids = tl.full([BLOCK_TOK, BLOCK_K], -1.0, dtype=tl.float32)
+    for rank in tl.static_range(0, BLOCK_K):
+        best = tl.max(scores, axis=1)
+        valid = best > -3.0e38
+        pick = tl.min(tl.where(scores == best[:, None], ids, 1.0e9), axis=1)
+        keep_scores = tl.where(
+            slots[None, :] == rank,
+            tl.where(valid, best, -3.0e38)[:, None],
+            keep_scores,
+        )
+        keep_ids = tl.where(
+            slots[None, :] == rank,
+            tl.where(valid, pick, -1.0)[:, None],
+            keep_ids,
+        )
+        scores = tl.where(ids == pick[:, None], -3.0e38, scores)
+    return keep_scores, keep_ids
+
+
+@triton.jit
+def _chunk_topk_park_kernel(
+    q_ptr,
+    chunk_means_ptr,
+    chunk_end_ptr,
+    cu_seqlens_ptr,
+    park_score_ptr,
+    park_id_ptr,
+    park_count_ptr,
+    num_heads,
+    park_batch_extent,
+    park_program_base,
+    stride_q_seq,
+    stride_q_head,
+    stride_q_d,
+    stride_chunk_mean_chunk,
+    stride_chunk_mean_head,
+    stride_chunk_mean_d,
+    HEAD_DIM: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    MAX_CHUNKS_PER_SEQUENCE: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    BLOCK_TOK: tl.constexpr,
+    BLOCK_CHUNK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    CAND_TILES: tl.constexpr,
+    pid_tok_offset,
+    batch_offset,
+):
+    """Stage 1 of the split scan: park each chunk tile's best candidates.
+
+    The reference kernel merges the carried best list with every tile's list.
+    That merge is 64% of the runtime because its 8 dependent reductions run on a
+    2-element (per token) wide slice -- a rank-16 tile that is nearly all
+    overhead.  Here each tile's best BLOCK_TOPK candidates are parked in a
+    per-program scratch slot (addressable by the tile counter) and the whole
+    cross-tile selection becomes a single rank chain in stage 2.
+    """
+    pid_tok = tl.program_id(0) + pid_tok_offset
+    pid_head = tl.program_id(1)
+    batch = tl.program_id(2) + batch_offset
+    if pid_head >= num_heads:
+        return
+
+    kv_head = pid_head // GROUP_SIZE
+    sequence_start = tl.load(cu_seqlens_ptr + batch)
+    sequence_end = tl.load(cu_seqlens_ptr + batch + 1)
+
+    local_tokens = pid_tok * BLOCK_TOK + tl.arange(0, BLOCK_TOK)
+    offs_token = sequence_start + local_tokens
+    token_mask = offs_token < sequence_end
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < HEAD_DIM
+    chunk_rows = tl.arange(0, BLOCK_CHUNK)
+    lane = chunk_rows.to(tl.float32)[None, :]
+
+    q_values = tl.load(
+        q_ptr + offs_token[:, None] * stride_q_seq + pid_head * stride_q_head + offs_d[None, :] * stride_q_d,
+        mask=token_mask[:, None] & mask_d[None, :],
+        other=0.0,
+    )
+
+    chunk_base = batch * MAX_CHUNKS_PER_SEQUENCE
+    program_slot = (
+        (park_program_base + tl.program_id(0) * num_heads + pid_head) * park_batch_extent
+        + tl.program_id(2)
+    )
+    park_stride = CAND_TILES * BLOCK_TOPK * BLOCK_TOK
+    park_base = program_slot * park_stride
+    token_lane = tl.arange(0, BLOCK_TOK)
+
+    if CHUNK_SIZE > 0:
+        local_last = tl.minimum(
+            pid_tok * BLOCK_TOK + BLOCK_TOK - 1,
+            sequence_end - sequence_start - 1,
+        )
+        history_chunks = tl.maximum(local_last // CHUNK_SIZE, 0)
+        history_chunks = tl.minimum(history_chunks, MAX_CHUNKS_PER_SEQUENCE)
+        num_chunk_tiles = (history_chunks + BLOCK_CHUNK - 1) // BLOCK_CHUNK
+    else:
+        num_chunk_tiles = (MAX_CHUNKS_PER_SEQUENCE + BLOCK_CHUNK - 1) // BLOCK_CHUNK
+
+    for chunk_tile in range(0, num_chunk_tiles):
+        local_start = chunk_tile * BLOCK_CHUNK
+        local_chunks = local_start + chunk_rows
+        chunk_mask = local_chunks < MAX_CHUNKS_PER_SEQUENCE
+        chunk_offsets = chunk_base + local_chunks
+        safe_offsets = tl.where(chunk_mask, chunk_offsets, chunk_base)
+
+        chunk_values = tl.load(
+            chunk_means_ptr
+            + safe_offsets[:, None] * stride_chunk_mean_chunk
+            + kv_head * stride_chunk_mean_head
+            + offs_d[None, :] * stride_chunk_mean_d,
+            mask=chunk_mask[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+        gating = tl.dot(q_values, tl.trans(chunk_values), out_dtype=tl.float32)
+
+        chunk_end = tl.load(chunk_end_ptr + safe_offsets, mask=chunk_mask, other=0)
+        valid = (
+            chunk_mask[None, :]
+            & token_mask[:, None]
+            & (chunk_end[None, :] > sequence_start)
+            & (offs_token[:, None] >= chunk_end[None, :])
+        )
+        scores = tl.where(valid, gating, -3.0e38)
+
+        tile_scores = tl.full([BLOCK_TOK, BLOCK_TOPK], -3.0e38, dtype=tl.float32)
+        tile_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1.0, dtype=tl.float32)
+        tile_scores, tile_ids = _rank_candidates(
+            scores,
+            lane,
+            (chunk_base + local_start).to(tl.float32),
+            tile_scores,
+            tile_ids,
+            BLOCK_TOPK,
+        )
+        slot = park_base + chunk_tile * BLOCK_TOPK * BLOCK_TOK
+        tl.store(
+            park_score_ptr + slot + tl.arange(0, BLOCK_TOPK)[:, None] * BLOCK_TOK + token_lane[None, :],
+            tl.trans(tile_scores),
+            mask=token_mask[None, :],
+        )
+        tl.store(
+            park_id_ptr + slot + tl.arange(0, BLOCK_TOPK)[:, None] * BLOCK_TOK + token_lane[None, :],
+            tl.trans(tile_ids),
+            mask=token_mask[None, :],
+        )
+
+    tl.store(park_count_ptr + program_slot, num_chunk_tiles)
+
+
+@triton.jit
+def _chunk_topk_gather_kernel(
+    park_score_ptr,
+    park_id_ptr,
+    park_count_ptr,
+    cu_seqlens_ptr,
+    selected_chunks_ptr,
+    num_heads,
+    park_batch_extent,
+    park_program_base,
+    stride_selected_rank,
+    stride_selected_head,
+    stride_selected_token,
+    TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    BLOCK_TOK: tl.constexpr,
+    BLOCK_TOK_PARK: tl.constexpr,
+    CAND_TILES: tl.constexpr,
+    pid_tok_offset,
+    batch_offset,
+):
+    """Stage 2: one exact rank chain over every parked candidate of a program.
+
+    ``BLOCK_TOK`` (stage-2 token tile) may be narrower than
+    ``BLOCK_TOK_PARK``; each stage-2 program then reads a token slice of its
+    stage-1 program.  Lane order is tile-major, i.e. still increasing in chunk
+    id within a tile, but the ranks inside a tile are score-ordered, so the
+    chain breaks ties on the parked id rather than the lane index.
+    """
+    pid_tok = tl.program_id(0) + pid_tok_offset
+    pid_head = tl.program_id(1)
+    batch = tl.program_id(2) + batch_offset
+    if pid_head >= num_heads:
+        return
+
+    tokens_per_park = BLOCK_TOK_PARK // BLOCK_TOK
+    # ``park_program_base`` is the first park token-block of this launch: the
+    # scratch is launch-local, so the slot must subtract it.
+    park_token_block = pid_tok // tokens_per_park - park_program_base
+    token_shift = (pid_tok % tokens_per_park) * BLOCK_TOK
+    program_slot = (
+        (park_token_block * num_heads + pid_head) * park_batch_extent
+        + tl.program_id(2)
+    )
+    park_stride = CAND_TILES * BLOCK_TOPK * BLOCK_TOK_PARK
+    park_base = program_slot * park_stride
+    num_tiles = tl.load(park_count_ptr + program_slot)
+
+    token_lane = tl.arange(0, BLOCK_TOK)
+    cand_lane = tl.arange(0, CAND_TILES * BLOCK_TOPK)
+    gather = (
+        park_base
+        + (cand_lane // BLOCK_TOPK)[:, None] * BLOCK_TOPK * BLOCK_TOK_PARK
+        + (cand_lane % BLOCK_TOPK)[:, None] * BLOCK_TOK_PARK
+        + token_shift
+        + token_lane[None, :]
+    )
+    live = (cand_lane < num_tiles * BLOCK_TOPK)[:, None]
+    scores = tl.trans(tl.load(park_score_ptr + gather, mask=live, other=-3.0e38))
+    ids = tl.trans(tl.load(park_id_ptr + gather, mask=live, other=-1.0))
+    scores, ids = _rank_candidates_by_id(scores, ids, BLOCK_TOK, BLOCK_TOPK)
+
+    sequence_start = tl.load(cu_seqlens_ptr + batch)
+    sequence_end = tl.load(cu_seqlens_ptr + batch + 1)
+    offs_token = sequence_start + pid_tok * BLOCK_TOK + token_lane
+    token_mask = offs_token < sequence_end
+    rank_offsets = tl.arange(0, BLOCK_TOPK)
+    selected = tl.trans(ids).to(tl.int32)
+    tl.store(
+        selected_chunks_ptr
+        + rank_offsets[:, None] * stride_selected_rank
+        + pid_head * stride_selected_head
+        + offs_token[None, :] * stride_selected_token,
+        selected,
+        mask=(rank_offsets[:, None] < TOPK) & token_mask[None, :] & (selected >= 0),
+    )
+
+
+@triton.jit
 def _merge_candidates(best_scores, best_ids, tile_scores, tile_ids, BLOCK_TOK: tl.constexpr, BLOCK_K: tl.constexpr):
     """Merge two candidate lists keeping the global best BLOCK_K.
 
@@ -393,6 +634,9 @@ def _compute_selected_chunks_batched_streaming_triton(
     block_d = max(16, triton.next_power_of_2(head_dim))
     block_tok, block_chunk = _streaming_tile_shape(max_chunks_per_sequence, block_topk)
     num_token_blocks = cdiv(max_seqlen, block_tok)
+    park_scores = None
+    park_ids = None
+    park_counts = None
     # ``batch`` selects dense chunk slots, so it stays a global index via
     # ``batch_offset``: both grid dimensions can then be partitioned.
     budget = min(_TOPK_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID)
@@ -401,41 +645,97 @@ def _compute_selected_chunks_batched_streaming_triton(
         1,
         budget // (num_heads * min(batch_size, batches_per_launch)),
     )
+    # Stage 1 parks each tile's candidates; stage 2 runs one rank chain over
+    # them.  The scratch is sized for one launch and reused by later launches.
+    cand_tiles = max(1, cdiv(max_chunks_per_sequence, block_chunk))
+    if cand_tiles > 8:
+        # 16 live tile slots plus the parking index tiles push the 128-token
+        # park kernel past the unified buffer, so halve the token tile there.
+        block_tok = 64
+        num_token_blocks = cdiv(max_seqlen, block_tok)
+    # The gather tile is [cand_tiles * BLOCK_TOPK, tokens]; at 128 lanes only a
+    # 32-token tile keeps both the parked scores and ids inside the UB.
+    group_tok = min(block_tok, 64) if cand_tiles <= 8 else 32
     for batch_start in range(0, batch_size, batches_per_launch):
         batch_end = min(batch_start + batches_per_launch, batch_size)
+        batch_extent = batch_end - batch_start
         for block_start in range(0, num_token_blocks, blocks_per_launch):
             block_end = min(block_start + blocks_per_launch, num_token_blocks)
-            grid = (block_end - block_start, num_heads, batch_end - batch_start)
-            _chunk_topk_batched_streaming_kernel[grid](
+            blocks = block_end - block_start
+            programs = blocks * num_heads * batch_extent
+            elems = programs * cand_tiles * block_topk * block_tok
+            if (
+                park_scores is None
+                or park_scores.numel() < elems
+            ):
+                park_scores = torch.empty(elems, device=q.device, dtype=torch.float32)
+                park_ids = torch.empty(elems, device=q.device, dtype=torch.float32)
+                park_counts = torch.empty(programs, device=q.device, dtype=torch.int32)
+            grid = (blocks, num_heads, batch_extent)
+            _chunk_topk_park_kernel[grid](
                 q,
                 chunk_means,
                 chunk_end,
                 cu_seqlens,
-                selected_chunks,
+                park_scores,
+                park_ids,
+                park_counts,
                 num_heads,
+                batch_extent,
+                0,
                 q.stride(0),
                 q.stride(1),
                 q.stride(2),
                 chunk_means.stride(0),
                 chunk_means.stride(1),
                 chunk_means.stride(2),
-                selected_chunks.stride(0),
-                selected_chunks.stride(1),
-                selected_chunks.stride(2),
                 HEAD_DIM=head_dim,
                 GROUP_SIZE=num_heads // num_kv_heads,
                 MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
                 CHUNK_SIZE=chunk_size if chunk_size is not None else 0,
-                TOPK=topk,
                 BLOCK_TOPK=block_topk,
                 BLOCK_TOK=block_tok,
                 BLOCK_CHUNK=block_chunk,
                 BLOCK_D=block_d,
+                CAND_TILES=cand_tiles,
                 pid_tok_offset=block_start,
                 batch_offset=batch_start,
                 num_warps=4,
                 num_stages=1,
             )
+            # Stage 2 must keep stage 1's batch slicing (the scratch is indexed
+            # by the launch-local batch id) and may only slice the token axis.
+            tokens_per_park = block_tok // group_tok
+            gblocks_per_launch = max(
+                1,
+                budget // (num_heads * batch_extent * tokens_per_park),
+            )
+            for gblock_start in range(block_start, block_end, gblocks_per_launch):
+                gblock_end = min(gblock_start + gblocks_per_launch, block_end)
+                _chunk_topk_gather_kernel[
+                    ((gblock_end - gblock_start) * tokens_per_park, num_heads, batch_extent)
+                ](
+                    park_scores,
+                    park_ids,
+                    park_counts,
+                    cu_seqlens,
+                    selected_chunks,
+                    num_heads,
+                    batch_extent,
+                    block_start,
+                    selected_chunks.stride(0),
+                    selected_chunks.stride(1),
+                    selected_chunks.stride(2),
+                    TOPK=topk,
+                    BLOCK_TOPK=block_topk,
+                    BLOCK_TOK=group_tok,
+                    BLOCK_TOK_PARK=block_tok,
+                    CAND_TILES=cand_tiles,
+                    pid_tok_offset=gblock_start * tokens_per_park,
+                    batch_offset=batch_start,
+                    num_warps=4,
+                    num_stages=1,
+                )
     return selected_chunks
 
 
