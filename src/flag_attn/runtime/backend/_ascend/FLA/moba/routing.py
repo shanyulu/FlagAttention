@@ -353,6 +353,16 @@ def _compute_selected_chunks_batched_streaming_triton(
         )
     if num_heads % num_kv_heads != 0:
         raise ValueError(f"q heads ({num_heads}) must be divisible by kv heads ({num_kv_heads})")
+    # Chunk ids are FP32 in this kernel (lane-based rank chain) and are written
+    # out by casting ``id_base + lane``, so every id must be exact in FP32.
+    # Ids are dense slots ``batch * capacity + chunk``; one batch of 65536
+    # chunks already needs 16.8M slots. Refuse rather than store a rounded id.
+    if num_chunk_slots >= (1 << 24):
+        raise ValueError(
+            f"routing top-k needs {num_chunk_slots} dense chunk slots, but the "
+            f"FP32 chunk-id path is exact only below {1 << 24}; pass the "
+            "sequences in smaller groups"
+        )
     if topk <= 0 or num_chunk_slots == 0:
         return torch.empty(
             (0, num_heads, q.shape[0]),
