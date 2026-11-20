@@ -87,6 +87,15 @@ _VARLEN_PROGRAMS_PER_SLICE = 4096
 # AICore watchdog: measured 0.92 s at 8192 programs, 1.84 s at 16384 and a
 # timeout at 65520 (D=128, 1024 chunks), so slice well below the legality cap.
 _TOPK_PROGRAMS_PER_SLICE = 8192
+# Parked candidates are 8 bytes per (tile, rank, token) and the buffer is per
+# launch; cap it so a large call does not reserve gigabytes for routing.
+_TOPK_PARK_BUDGET_BYTES = 256 * 1024**2
+# Stage 2 ranks the candidate axis in groups of at most this many lanes.  128
+# lanes x 32 tokens keeps the score/id/offset tiles plus the unrolled rank chain
+# well inside the 192 KiB unified buffer; 512 lanes (the 524288-token case)
+# needs 225 KiB and fails to compile.  Shapes with fewer lanes take the
+# single-group path unchanged.
+_GATHER_MAX_CAND_LANES = 128
 # Load/store-only kernels reserve no workspace: legality-bound.
 _MERGE_ROWS_PER_SLICE = min(_MAX_LAUNCH_GRID, _workspace_programs(0))
 # Measured 0 KiB/program (loads/stores only, disjoint rows), but keep every
@@ -352,6 +361,8 @@ def _chunk_topk_gather_kernel(
     BLOCK_TOK: tl.constexpr,
     BLOCK_TOK_PARK: tl.constexpr,
     CAND_TILES: tl.constexpr,
+    GROUP_CAND: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
     pid_tok_offset,
     batch_offset,
 ):
@@ -362,6 +373,14 @@ def _chunk_topk_gather_kernel(
     stage-1 program.  Lane order is tile-major, i.e. still increasing in chunk
     id within a tile, but the ranks inside a tile are score-ordered, so the
     chain breaks ties on the parked id rather than the lane index.
+
+    The candidate axis is ranked in groups of at most ``GROUP_CAND`` lanes:
+    materializing all ``CAND_TILES * BLOCK_TOPK`` lanes at once (512 at the
+    524288-token case) needs 225 KiB of the 192 KiB unified buffer for the
+    score, id and offset tiles alone.  Each group is ranked exactly by
+    (score desc, chunk id asc), then merged with the running top list by
+    ranking the ``2 * BLOCK_TOPK`` join, which preserves that order because
+    the group lists and the running list are disjoint in id.
     """
     pid_tok = tl.program_id(0) + pid_tok_offset
     pid_head = tl.program_id(1)
@@ -383,25 +402,55 @@ def _chunk_topk_gather_kernel(
     num_tiles = tl.load(park_count_ptr + program_slot)
 
     token_lane = tl.arange(0, BLOCK_TOK)
-    cand_lane = tl.arange(0, CAND_TILES * BLOCK_TOPK)
-    gather = (
-        park_base
-        + (cand_lane // BLOCK_TOPK)[:, None] * BLOCK_TOPK * BLOCK_TOK_PARK
-        + (cand_lane % BLOCK_TOPK)[:, None] * BLOCK_TOK_PARK
-        + token_shift
-        + token_lane[None, :]
-    )
-    live = (cand_lane < num_tiles * BLOCK_TOPK)[:, None]
-    scores = tl.trans(tl.load(park_score_ptr + gather, mask=live, other=-3.0e38))
-    ids = tl.trans(tl.load(park_id_ptr + gather, mask=live, other=-1.0))
-    scores, ids = _rank_candidates_by_id(scores, ids, BLOCK_TOK, BLOCK_TOPK)
+    group_lane = tl.arange(0, GROUP_CAND)
+    if NUM_GROUPS == 1:
+        cand_lane = group_lane
+        gather = (
+            park_base
+            + (cand_lane // BLOCK_TOPK)[:, None] * BLOCK_TOPK * BLOCK_TOK_PARK
+            + (cand_lane % BLOCK_TOPK)[:, None] * BLOCK_TOK_PARK
+            + token_shift
+            + token_lane[None, :]
+        )
+        live = (cand_lane < num_tiles * BLOCK_TOPK)[:, None]
+        scores = tl.load(park_score_ptr + gather, mask=live, other=-3.0e38)
+        ids = tl.load(park_id_ptr + gather, mask=live, other=-1.0)
+        _, ids = _rank_candidates_axis0(scores, ids, BLOCK_TOK, BLOCK_TOPK)
+    else:
+        best_scores = tl.full([BLOCK_TOK, BLOCK_TOPK], -3.0e38, dtype=tl.float32)
+        best_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1.0, dtype=tl.float32)
+        for group in range(0, NUM_GROUPS):
+            cand_lane = group * GROUP_CAND + group_lane
+            gather = (
+                park_base
+                + (cand_lane // BLOCK_TOPK)[:, None] * BLOCK_TOPK * BLOCK_TOK_PARK
+                + (cand_lane % BLOCK_TOPK)[:, None] * BLOCK_TOK_PARK
+                + token_shift
+                + token_lane[None, :]
+            )
+            live = (cand_lane < num_tiles * BLOCK_TOPK)[:, None]
+            scores = tl.load(park_score_ptr + gather, mask=live, other=-3.0e38)
+            ids = tl.load(park_id_ptr + gather, mask=live, other=-1.0)
+            group_scores, group_ids = _rank_candidates_axis0(scores, ids, BLOCK_TOK, BLOCK_TOPK)
+            join_scores = tl.reshape(
+                tl.join(best_scores, tl.trans(group_scores)),
+                (BLOCK_TOK, 2 * BLOCK_TOPK),
+            )
+            join_ids = tl.reshape(
+                tl.join(best_ids, tl.trans(group_ids)),
+                (BLOCK_TOK, 2 * BLOCK_TOPK),
+            )
+            best_scores, best_ids = _rank_candidates_by_id(
+                join_scores, join_ids, BLOCK_TOK, BLOCK_TOPK
+            )
+        ids = tl.trans(best_ids)
 
     sequence_start = tl.load(cu_seqlens_ptr + batch)
     sequence_end = tl.load(cu_seqlens_ptr + batch + 1)
     offs_token = sequence_start + pid_tok * BLOCK_TOK + token_lane
     token_mask = offs_token < sequence_end
     rank_offsets = tl.arange(0, BLOCK_TOPK)
-    selected = tl.trans(ids).to(tl.int32)
+    selected = ids.to(tl.int32)
     tl.store(
         selected_chunks_ptr
         + rank_offsets[:, None] * stride_selected_rank
@@ -410,6 +459,35 @@ def _chunk_topk_gather_kernel(
         selected,
         mask=(rank_offsets[:, None] < TOPK) & token_mask[None, :] & (selected >= 0),
     )
+
+
+@triton.jit
+def _rank_candidates_axis0(scores, ids, BLOCK_TOK: tl.constexpr, BLOCK_K: tl.constexpr):
+    """Same chain as ``_rank_candidates_by_id`` over a [BLOCK_CAND, BLOCK_TOK] tile.
+
+    The gather loads its candidates transposed (candidate rows are contiguous in
+    the scratch), so reducing axis 0 avoids an explicit transpose per program;
+    the keep list is already in the [rank, token] layout the epilogue stores.
+    """
+    slots = tl.arange(0, BLOCK_K)
+    keep_scores = tl.full([BLOCK_K, BLOCK_TOK], -3.0e38, dtype=tl.float32)
+    keep_ids = tl.full([BLOCK_K, BLOCK_TOK], -1.0, dtype=tl.float32)
+    for rank in tl.static_range(0, BLOCK_K):
+        best = tl.max(scores, axis=0)
+        valid = best > -3.0e38
+        pick = tl.min(tl.where(scores == best[None, :], ids, 1.0e9), axis=0)
+        keep_scores = tl.where(
+            slots[:, None] == rank,
+            tl.where(valid, best, -3.0e38)[None, :],
+            keep_scores,
+        )
+        keep_ids = tl.where(
+            slots[:, None] == rank,
+            tl.where(valid, pick, -1.0)[None, :],
+            keep_ids,
+        )
+        scores = tl.where(ids == pick[None, :], -3.0e38, scores)
+    return keep_scores, keep_ids
 
 
 @triton.jit
@@ -646,16 +724,26 @@ def _compute_selected_chunks_batched_streaming_triton(
         budget // (num_heads * min(batch_size, batches_per_launch)),
     )
     # Stage 1 parks each tile's candidates; stage 2 runs one rank chain over
-    # them.  The scratch is sized for one launch and reused by later launches.
+    # them.  The scratch is sized for one launch and reused by later launches,
+    # and the launch is shrunk until that scratch fits the park budget: the
+    # candidates are 8 bytes per (tile, rank, token), which is 32x the score
+    # tile they came from, so an unbounded launch would eat GBs.
     cand_tiles = max(1, cdiv(max_chunks_per_sequence, block_chunk))
     if cand_tiles > 8:
         # 16 live tile slots plus the parking index tiles push the 128-token
-        # park kernel past the unified buffer, so halve the token tile there.
-        block_tok = 64
-        num_token_blocks = cdiv(max_seqlen, block_tok)
-    # The gather tile is [cand_tiles * BLOCK_TOPK, tokens]; at 128 lanes only a
-    # 32-token tile keeps both the parked scores and ids inside the UB.
+        # park kernel past the unified buffer; narrow the chunk tile instead.
+        block_chunk = 32
+        cand_tiles = max(1, cdiv(max_chunks_per_sequence, block_chunk))
+    park_program_bytes = cand_tiles * block_topk * block_tok * 8
+    park_programs = max(1, _TOPK_PARK_BUDGET_BYTES // park_program_bytes)
+    budget = min(budget, park_programs)
+    # The gather tile is [min(CAND_TILES * BLOCK_TOPK, _GATHER_MAX_CAND_LANES),
+    # tokens]; wider chunk spaces also narrow the stage-2 token tile because the
+    # candidate loop runs once per group.
     group_tok = min(block_tok, 64) if cand_tiles <= 8 else 32
+    total_cand_lanes = cand_tiles * block_topk
+    group_cand = min(total_cand_lanes, _GATHER_MAX_CAND_LANES)
+    num_groups = total_cand_lanes // group_cand
     for batch_start in range(0, batch_size, batches_per_launch):
         batch_end = min(batch_start + batches_per_launch, batch_size)
         batch_extent = batch_end - batch_start
@@ -731,6 +819,8 @@ def _compute_selected_chunks_batched_streaming_triton(
                     BLOCK_TOK=group_tok,
                     BLOCK_TOK_PARK=block_tok,
                     CAND_TILES=cand_tiles,
+                    GROUP_CAND=group_cand,
+                    NUM_GROUPS=num_groups,
                     pid_tok_offset=gblock_start * tokens_per_park,
                     batch_offset=batch_start,
                     num_warps=4,
