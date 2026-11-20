@@ -15,6 +15,7 @@
 """Ascend orchestration for Triton MoBA (forward, inference, backward)."""
 
 import os
+from functools import lru_cache
 
 import torch
 
@@ -64,6 +65,37 @@ def _route_out_budget_bytes() -> int:
     except Exception:
         return floor
     return max(floor, int(total_bytes * 0.5))
+
+
+def _uncached_sequence_lengths(cu_seqlens: torch.Tensor) -> tuple:
+    bounds = cu_seqlens.tolist()
+    return tuple(end - start for start, end in zip(bounds, bounds[1:]))
+
+
+@lru_cache(maxsize=8)
+def _cached_sequence_lengths(cu_seqlens: torch.Tensor, tensor_version: int) -> tuple:
+    """Host copy of the packed sequence lengths, cached per tensor version.
+
+    The inference path needs the sequence lengths twice on the host: to validate
+    the caller's ``max_seqlen`` and to plan the routed rank passes.  Reading them
+    once per distinct tensor version keeps both checks exact without a
+    device-to-host read on every call.  The tensor itself is part of the key, so
+    a different caller tensor never reuses stale lengths, and ``_version`` is
+    part of it, so an in-place ``cu_seqlens`` update re-reads (the same pattern
+    as ``_validated_chunk_metadata`` on the autograd path).
+    """
+    del tensor_version
+    return _uncached_sequence_lengths(cu_seqlens)
+
+
+def _host_sequence_lengths(cu_seqlens: torch.Tensor) -> tuple:
+    try:
+        tensor_version = cu_seqlens._version
+    except RuntimeError:
+        # Inference-mode tensors do not track a version counter, so caching
+        # could hide an in-place update; read them on every call instead.
+        return _uncached_sequence_lengths(cu_seqlens)
+    return _cached_sequence_lengths(cu_seqlens, tensor_version)
 
 
 class MixedAttention(torch.autograd.Function):
@@ -247,7 +279,13 @@ class MixedAttention(torch.autograd.Function):
 
 
 
-def _plan_rank_passes(selected_chunks, head_dim: int, element_size: int):
+def _plan_rank_passes(
+    selected_chunks,
+    sequence_lengths,
+    chunk_size: int,
+    head_dim: int,
+    element_size: int,
+):
     """Group historical ranks into as few route passes as the output budget allows.
 
     The previous policy sized every pass by the *worst case* row count
@@ -257,6 +295,17 @@ def _plan_rank_passes(selected_chunks, head_dim: int, element_size: int):
     redundant merge/reload work while keeping the routed-attention output under
     the same byte budget.
 
+    The row count is derived analytically from the host copy of ``cu_seqlens``
+    (``sequence_lengths``) instead of reading ``(selected_chunks >= 0).sum()``
+    back from the device: rank ``r`` is filled for a token exactly when the
+    token is at least ``(r + 1) * chunk_size`` tokens into its sequence,
+    whatever the top-k scores are, so::
+
+        rows(r) = heads * sum_s max(0, length_s - (r + 1) * chunk_size)
+
+    This is exact, needs no device readback, and preserves the previous pass
+    grouping (including the one-pass-per-rank case at 262144 tokens).
+
     A second, independent bound is the int32 element index that the kernels use
     for routed rows.  Triton-Ascend computes ``row * head_dim`` in int32 inside
     the merge gather, so a pass with ``rows * head_dim >= 2**31`` wraps and traps
@@ -265,14 +314,18 @@ def _plan_rank_passes(selected_chunks, head_dim: int, element_size: int):
     bytes: 65536 tokens (940M elements, 1.88 GB) already exceeds the byte bound
     and still runs correctly.
     """
-    num_ranks = selected_chunks.shape[0]
+    num_ranks, num_heads, _ = selected_chunks.shape
     if num_ranks <= 0:
         return []
     bytes_per_row = head_dim * element_size + 4  # output row + fp32 lse
     budget_rows = max(1, _route_out_budget_bytes() // max(bytes_per_row, 1))
     element_cap_rows = (2**31 - 1) // max(head_dim, 1)
     budget_rows = min(budget_rows, element_cap_rows)
-    counts = (selected_chunks >= 0).sum(dim=(1, 2)).tolist()
+    counts = [
+        num_heads
+        * sum(max(0, length - (rank + 1) * chunk_size) for length in sequence_lengths)
+        for rank in range(num_ranks)
+    ]
     if counts and max(counts) > element_cap_rows:
         raise ValueError(
             "a single routing rank has "
@@ -305,9 +358,12 @@ def _moba_attn_varlen_inference(
     """Device-side forward path with native GQA and index-only sparse routes."""
     seqlen, num_q_heads, head_dim = q.shape
     # ``max_seqlen`` sizes the local-attention grid, so an understated value
-    # would leave the tail of a longer sequence unwritten. Validate it here
-    # because the inference path has no other host readback.
-    actual_max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+    # would leave the tail of a longer sequence unwritten.  Validate it against
+    # the host copy of ``cu_seqlens`` (cached per tensor version), which is the
+    # same source the pass planner uses: the check stays exact and does not
+    # block on a device-to-host copy on every call.
+    sequence_lengths = _host_sequence_lengths(cu_seqlens)
+    actual_max_seqlen = max(sequence_lengths)
     if max_seqlen < actual_max_seqlen:
         raise ValueError(
             f"max_seqlen ({max_seqlen}) is smaller than the actual maximum sequence length ({actual_max_seqlen})"
@@ -361,6 +417,8 @@ def _moba_attn_varlen_inference(
     block_m = _attention_launch_config(head_dim, q.device)[0]
     rank_passes = _plan_rank_passes(
         selected_chunks,
+        sequence_lengths,
+        chunk_size=moba_chunk_size,
         head_dim=head_dim,
         element_size=q.element_size(),
     )

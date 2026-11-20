@@ -559,6 +559,12 @@ def _fused_merge_softmax_triton(
         return
 
     rows, block_d, num_tiles, grid = _merge_launch_config(num_rows, head_dim)
+    # With at most 8 routes the whole route axis is gathered as one
+    # ``[8, ROWS]`` tile, so the max and normalizer passes share a single
+    # ``route_positions``/``moba_lse`` gather.  More routes keep the shipped
+    # per-route loop (the topk=33/63 tests); the kernel picks between the two
+    # bodies on this constexpr.
+    num_routes_pad = 8 if topk <= 8 else 0
     _fused_merge_softmax_kernel[(grid,)](
         self_out,
         self_lse,
@@ -587,6 +593,7 @@ def _fused_merge_softmax_triton(
         BLOCK_D=block_d,
         ROWS=rows,
         NUM_ROUTES=topk,
+        NUM_ROUTES_PAD=num_routes_pad,
         num_warps=_MERGE_NUM_WARPS,
         num_stages=1,
     )
@@ -663,6 +670,7 @@ def _fused_merge_softmax_kernel(
     BLOCK_D: tl.constexpr,
     ROWS: tl.constexpr,
     NUM_ROUTES: tl.constexpr,
+    NUM_ROUTES_PAD: tl.constexpr,
 ):
     """Row-tiled merge kernel; see ``_fused_merge_softmax_triton``.
 
@@ -670,9 +678,18 @@ def _fused_merge_softmax_kernel(
     ``p, p + num_programs, ...`` so the launch stays within Ascend's 65535
     program limit while each tile stays small (``[ROWS, BLOCK_D]``).  Rows
     outside ``[0, num_rows)`` (the tail of the last tile) are masked on every
-    load and store.  The route axis is an unrolled loop, which keeps every tile
-    rank-2 (Triton-Ascend miscompiles rank-1 zero materializations) and lets the
-    compiler reuse the fp32 accumulators across routes.
+    load and store.
+
+    With ``NUM_ROUTES_PAD > 0`` (at most 8 routes) the route axis is loaded as
+    one ``[NUM_ROUTES_PAD, ROWS]`` tile of positions and LSEs, shared by the max
+    pass, the normalizer pass and the routed value loop.  ``tl.max`` over the
+    route axis is order-free, so it equals the shipped per-route running max.
+    The normalizer keeps the shipped *sequential route order* by extracting one
+    lane per route (adding zeros is exact) before the running fp32 sum, and the
+    value loop reuses those per-route weights while reloading only the 1-D
+    positions it needs for the gather.  Results are therefore bit-identical to
+    the shipped loop.  With ``NUM_ROUTES_PAD == 0`` (more than 8 routes) the
+    shipped per-route loop runs verbatim.
     """
     pid = tl.program_id(0)
     offs_r = tl.arange(0, ROWS)
@@ -693,59 +710,82 @@ def _fused_merge_softmax_kernel(
             other=0.0,
         ).to(tl.float32)
 
-        # Pass 1: running max over the self term and every live route.
-        max_lse = self_lse
-        for k in tl.static_range(NUM_ROUTES):
-            pos = tl.load(
-                route_positions_ptr + k * stride_route_rank + r * stride_route_row,
-                mask=row_ok,
+        if NUM_ROUTES_PAD > 0:
+            k_offs = tl.arange(0, NUM_ROUTES_PAD)
+            k_ok = k_offs < NUM_ROUTES
+            pos2 = tl.load(
+                route_positions_ptr
+                + k_offs[:, None] * stride_route_rank
+                + r[None, :] * stride_route_row,
+                mask=k_ok[:, None] & row_ok[None, :],
                 other=-1,
             )
-            safe_pos = tl.maximum(pos, 0)
-            lse_k = tl.load(
-                moba_lse_ptr + safe_pos,
-                mask=pos >= 0,
+            lse2 = tl.load(
+                moba_lse_ptr + tl.maximum(pos2, 0),
+                mask=pos2 >= 0,
                 other=-float("inf"),
             ).to(tl.float32)
-            max_lse = tl.maximum(max_lse, lse_k)
 
-        # Pass 2: normalizer.  Padding lanes load -inf and are forced to 0.
-        self_se = tl.exp(self_lse - max_lse)
-        total_se = self_se
-        for k in tl.static_range(NUM_ROUTES):
-            pos = tl.load(
-                route_positions_ptr + k * stride_route_rank + r * stride_route_row,
+            # Pass 1: max over the route axis; padded lanes are -inf and the
+            # reduction is order-free.
+            max_lse = tl.maximum(self_lse, tl.max(lse2, axis=0))
+
+            # Pass 2: extract one route lane at a time and accumulate in route
+            # order, exactly like the shipped loop (the other lanes add 0.0).
+            w2 = tl.where(pos2 >= 0, tl.exp(lse2 - max_lse[None, :]), 0.0)
+            self_se = tl.exp(self_lse - max_lse)
+            total_se = self_se
+            for k in tl.static_range(NUM_ROUTES):
+                total_se += tl.sum(tl.where(k_offs[:, None] == k, w2, 0.0), axis=0)
+
+            merged_lse = tl.log(total_se) + max_lse
+            tl.store(
+                final_lse_ptr + head * stride_final_lse_head + token * stride_final_lse_token,
+                merged_lse,
                 mask=row_ok,
-                other=-1,
             )
-            safe_pos = tl.maximum(pos, 0)
-            lse_k = tl.load(
-                moba_lse_ptr + safe_pos,
-                mask=pos >= 0,
-                other=-float("inf"),
-            ).to(tl.float32)
-            total_se += tl.where(pos >= 0, tl.exp(lse_k - max_lse), 0.0)
 
-        merged_lse = tl.log(total_se) + max_lse
-        tl.store(
-            final_lse_ptr + head * stride_final_lse_head + token * stride_final_lse_token,
-            merged_lse,
-            mask=row_ok,
-        )
+            inv_total = 1.0 / total_se
+            self_factor = self_se * inv_total
 
-        inv_total = 1.0 / total_se
-        self_factor = self_se * inv_total
+            for d_start in range(0, head_dim, BLOCK_D):
+                cols = d_start + offs_d
+                mask_d = cols < head_dim
+                self_vals = tl.load(
+                    self_out_ptr + r[:, None] * stride_self_row + cols[None, :] * stride_self_d,
+                    mask=row_ok[:, None] & mask_d[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc = self_vals * self_factor[:, None]
 
-        for d_start in range(0, head_dim, BLOCK_D):
-            cols = d_start + offs_d
-            mask_d = cols < head_dim
-            self_vals = tl.load(
-                self_out_ptr + r[:, None] * stride_self_row + cols[None, :] * stride_self_d,
-                mask=row_ok[:, None] & mask_d[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            acc = self_vals * self_factor[:, None]
+                for k in tl.static_range(NUM_ROUTES):
+                    # Only the position needs reloading for the gather; the LSE
+                    # weight comes from the shared tile above.
+                    pos = tl.load(
+                        route_positions_ptr + k * stride_route_rank + r * stride_route_row,
+                        mask=row_ok,
+                        other=-1,
+                    )
+                    mask_k = pos >= 0
+                    safe_pos = tl.maximum(pos, 0)
+                    weight_k = tl.sum(tl.where(k_offs[:, None] == k, w2, 0.0), axis=0)
+                    factor_k = weight_k * inv_total
+                    vals = tl.load(
+                        moba_out_ptr + safe_pos[:, None] * stride_moba_row + cols[None, :] * stride_moba_d,
+                        mask=mask_k[:, None] & mask_d[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc += vals * factor_k[:, None]
 
+                tl.store(
+                    out_ptr + r[:, None] * stride_out_row + cols[None, :] * stride_out_d,
+                    acc,
+                    mask=row_ok[:, None] & mask_d[None, :],
+                )
+        else:
+            # Shipped per-route path (more than 8 routes).
+            # Pass 1: running max over the self term and every live route.
+            max_lse = self_lse
             for k in tl.static_range(NUM_ROUTES):
                 pos = tl.load(
                     route_positions_ptr + k * stride_route_rank + r * stride_route_row,
@@ -753,22 +793,73 @@ def _fused_merge_softmax_kernel(
                     other=-1,
                 )
                 safe_pos = tl.maximum(pos, 0)
-                mask_k = pos >= 0
                 lse_k = tl.load(
                     moba_lse_ptr + safe_pos,
-                    mask=mask_k,
+                    mask=pos >= 0,
                     other=-float("inf"),
                 ).to(tl.float32)
-                factor_k = tl.where(mask_k, tl.exp(lse_k - max_lse), 0.0) * inv_total
-                vals = tl.load(
-                    moba_out_ptr + safe_pos[:, None] * stride_moba_row + cols[None, :] * stride_moba_d,
-                    mask=mask_k[:, None] & mask_d[None, :],
+                max_lse = tl.maximum(max_lse, lse_k)
+
+            # Pass 2: normalizer.  Padding lanes load -inf and are forced to 0.
+            self_se = tl.exp(self_lse - max_lse)
+            total_se = self_se
+            for k in tl.static_range(NUM_ROUTES):
+                pos = tl.load(
+                    route_positions_ptr + k * stride_route_rank + r * stride_route_row,
+                    mask=row_ok,
+                    other=-1,
+                )
+                safe_pos = tl.maximum(pos, 0)
+                lse_k = tl.load(
+                    moba_lse_ptr + safe_pos,
+                    mask=pos >= 0,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                total_se += tl.where(pos >= 0, tl.exp(lse_k - max_lse), 0.0)
+
+            merged_lse = tl.log(total_se) + max_lse
+            tl.store(
+                final_lse_ptr + head * stride_final_lse_head + token * stride_final_lse_token,
+                merged_lse,
+                mask=row_ok,
+            )
+
+            inv_total = 1.0 / total_se
+            self_factor = self_se * inv_total
+
+            for d_start in range(0, head_dim, BLOCK_D):
+                cols = d_start + offs_d
+                mask_d = cols < head_dim
+                self_vals = tl.load(
+                    self_out_ptr + r[:, None] * stride_self_row + cols[None, :] * stride_self_d,
+                    mask=row_ok[:, None] & mask_d[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                acc += vals * factor_k[:, None]
+                acc = self_vals * self_factor[:, None]
 
-            tl.store(
-                out_ptr + r[:, None] * stride_out_row + cols[None, :] * stride_out_d,
-                acc,
-                mask=row_ok[:, None] & mask_d[None, :],
-            )
+                for k in tl.static_range(NUM_ROUTES):
+                    pos = tl.load(
+                        route_positions_ptr + k * stride_route_rank + r * stride_route_row,
+                        mask=row_ok,
+                        other=-1,
+                    )
+                    safe_pos = tl.maximum(pos, 0)
+                    mask_k = pos >= 0
+                    lse_k = tl.load(
+                        moba_lse_ptr + safe_pos,
+                        mask=mask_k,
+                        other=-float("inf"),
+                    ).to(tl.float32)
+                    factor_k = tl.where(mask_k, tl.exp(lse_k - max_lse), 0.0) * inv_total
+                    vals = tl.load(
+                        moba_out_ptr + safe_pos[:, None] * stride_moba_row + cols[None, :] * stride_moba_d,
+                        mask=mask_k[:, None] & mask_d[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc += vals * factor_k[:, None]
+
+                tl.store(
+                    out_ptr + r[:, None] * stride_out_row + cols[None, :] * stride_out_d,
+                    acc,
+                    mask=row_ok[:, None] & mask_d[None, :],
+                )

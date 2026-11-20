@@ -1108,6 +1108,13 @@ def _compact_routes(selected_chunks: torch.Tensor, num_chunks: int, num_heads: i
 
     Invalid routes (chunk id out of range) sort last under the sentinel
     ``num_experts``; they are not counted and their route position stays -1.
+
+    The inverse permutation is obtained by sorting ``order`` itself: because
+    ``order`` is a permutation of ``0 .. num_slots - 1``, ``torch.sort`` returns
+    the identity as values and the inverse permutation as indices, and that is
+    exactly ``positions_of_slot``.  An FP32 key represents every slot id exactly
+    while ``num_slots < 2**24``; above that (and for the expert-space fallback
+    below) the shipped scatter kernel is kept.
     """
     topk = selected_chunks.shape[0]
     device = selected_chunks.device
@@ -1144,15 +1151,28 @@ def _compact_routes(selected_chunks: torch.Tensor, num_chunks: int, num_heads: i
     # a slot is exactly slot % (seqlen * num_heads).
     order = order.to(torch.int32)
     query_indices = order % (seqlen * num_heads)
-    _scatter_route_metadata_kernel[(cdiv(num_slots, _ROUTE_SCATTER_BLOCK),)](
-        order,
-        route_positions,
-        num_slots,
-        expert_offsets[num_experts:],
-        BLOCK=_ROUTE_SCATTER_BLOCK,
-        num_warps=4,
-        num_stages=1,
-    )
+    if num_slots < (1 << 24):
+        # ``order`` is a permutation, so sorting it returns (arange, order**-1)
+        # and the indices are the compacted position of every slot.  Two FP32
+        # sorts (expert key + inverse key) are still cheaper than the scatter
+        # kernel: the Ascend FP32 sort is AiCore-resident, the scatter is not.
+        _, positions_of_slot = torch.sort(order.to(torch.float32))
+        route_positions = torch.where(
+            valid,
+            positions_of_slot.to(torch.int32),
+            torch.full_like(order, -1),
+        )
+    else:
+        # FP32 keys would round slot ids >= 2**24 and break the inverse.
+        _scatter_route_metadata_kernel[(cdiv(num_slots, _ROUTE_SCATTER_BLOCK),)](
+            order,
+            route_positions,
+            num_slots,
+            expert_offsets[num_experts:],
+            BLOCK=_ROUTE_SCATTER_BLOCK,
+            num_warps=4,
+            num_stages=1,
+        )
     route_positions = route_positions.view(topk, seqlen, num_heads).reshape(topk, seqlen * num_heads)
     return query_indices, route_positions, expert_counts, expert_offsets
 
