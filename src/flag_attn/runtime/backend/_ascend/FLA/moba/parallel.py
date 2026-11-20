@@ -21,6 +21,7 @@ import torch
 
 from flag_attn.runtime.backend._ascend.FLA.moba.attention import (
     _attention_launch_config,
+    _routed_attention_launch_config,
     _fused_merge_softmax_triton,
     _fused_merge_softmax_triton_inplace,
     _routed_sparse_attention_triton,
@@ -414,7 +415,7 @@ def _moba_attn_varlen_inference(
         historical_topk,
         moba_chunk_size,
     )
-    block_m = _attention_launch_config(head_dim, q.device)[0]
+    block_m = _routed_attention_launch_config(head_dim, q.device)[0]
     rank_passes = _plan_rank_passes(
         selected_chunks,
         sequence_lengths,

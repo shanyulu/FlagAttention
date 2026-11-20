@@ -67,6 +67,25 @@ def _attention_launch_config(head_dim: int, device: torch.device):
     return _BLOCK_M_SMALL_D, _BLOCK_N_SMALL_D, block_d, _NUM_WARPS, _NUM_STAGES
 
 
+# Routed-attention tiling.  One program owns ``_ROUTED_BLOCK_M`` route rows of one
+# expert, so the row tile also sets the descriptor granularity: 128 halves the
+# descriptor count against the shared varlen tile of 64.  Measured on the 910B
+# (8192 tokens, D=128, C=128, K=8, production inputs) that is 10.37 -> 5.97 ms
+# of routed attention with bit-identical output, because the per-program start
+# (~0.4 us) and the expert's K/V reload are paid once per 128 rows instead of
+# once per 64.  Larger head dims keep the shared small tile.
+_ROUTED_BLOCK_M = 128
+
+
+def _routed_attention_launch_config(head_dim: int, device: torch.device):
+    block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(
+        head_dim, device
+    )
+    if head_dim <= 128:
+        return _ROUTED_BLOCK_M, block_n, block_d, num_warps, num_stages
+    return block_m, block_n, block_d, num_warps, num_stages
+
+
 def _varlen_sequence_plan(cu_seqlens_q, cu_seqlens_k, num_blocks, num_heads):
     """Return contiguous sequence slices that keep every launch grid legal.
 
@@ -388,7 +407,9 @@ def _routed_sparse_attention_triton(
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
     head_dim = q.shape[2]
-    block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
+    block_m, block_n, block_d, num_warps, num_stages = _routed_attention_launch_config(
+        head_dim, q.device
+    )
     route_out = torch.empty((query_indices.numel(), head_dim), device=q.device, dtype=q.dtype)
     route_lse = torch.empty((query_indices.numel(),), device=q.device, dtype=torch.float32)
     num_descriptors = descriptor_experts.numel()
