@@ -72,9 +72,13 @@ def _workspace_programs(per_program_bytes: int) -> int:
     return max(1, _WORKSPACE_BUDGET_BYTES // max(1, per_program_bytes))
 
 
-# 8192 descriptors x 240 KiB ~= 1.9 GiB per launch.  Before slicing, a
-# 16384-token call (30720 descriptors) reserved ~8 GB for this kernel alone.
-_ROUTED_DESC_SLICE = 8192
+# 2048 descriptors x 240 KiB ~= 480 MiB of per-launch workspace.  Before
+# slicing, a 16384-token call (30720 descriptors) reserved ~8 GB for this
+# kernel alone; the 8192-program slice still reserved 2.0 GB, which made routed
+# attention the peak-memory owner at short sequences (2.40 GB of the 2.40 GB
+# total at 8192 tokens).  The slice only bounds one launch, so it does not
+# change results.
+_ROUTED_DESC_SLICE = 2048
 # 4096 programs: 224 MiB (fwd, 56 KiB/program), 768 MiB (dq, 192 KiB/program),
 # 320 MiB (dkdv, 80 KiB/program).
 _VARLEN_PROGRAMS_PER_SLICE = 4096

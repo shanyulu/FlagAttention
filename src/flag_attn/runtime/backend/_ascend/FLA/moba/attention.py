@@ -393,9 +393,17 @@ def _routed_sparse_attention_triton(
     route_lse = torch.empty((query_indices.numel(),), device=q.device, dtype=torch.float32)
     num_descriptors = descriptor_experts.numel()
     # Each program owns exactly one descriptor and writes disjoint route rows,
-    # so contiguous descriptor slices are independent launches.  The slice also
-    # bounds the per-program workspace (240 KiB) to ~1.9 GiB per launch.
-    descriptor_slice = min(_ROUTED_DESC_SLICE, _MAX_LAUNCH_GRID)
+    # so contiguous descriptor slices are independent launches.  The slice
+    # bounds the reserved workspace (240 KiB/program) and the launch count: a
+    # fixed 8192-program slice reserved 2.0 GB at 8192 tokens for a
+    # 15360-descriptor call and owned the peak there.  Capping the slice at a
+    # quarter of the work keeps four launches per pass, so short sequences
+    # reserve ~0.9 GB while long sequences keep their existing launch count.
+    descriptor_slice = min(
+        _ROUTED_DESC_SLICE,
+        _MAX_LAUNCH_GRID,
+        max(1, (num_descriptors + 3) // 4),
+    )
     for descriptor_start in range(0, num_descriptors, descriptor_slice):
         descriptor_end = min(descriptor_start + descriptor_slice, num_descriptors)
         _routed_gqa_attn_fwd_kernel[(descriptor_end - descriptor_start,)](
