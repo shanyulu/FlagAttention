@@ -794,8 +794,13 @@ def _fused_merge_softmax_kernel(
                     safe_pos = tl.maximum(pos, 0)
                     weight_k = tl.sum(tl.where(k_offs[:, None] == k, w2, 0.0), axis=0)
                     factor_k = weight_k * inv_total
+                    # ``safe_pos * head_dim`` exceeds int32 once a pass has
+                    # >= 2**31 routed elements (262144 training tokens); the
+                    # int64 cast keeps the gather address exact.
                     vals = tl.load(
-                        moba_out_ptr + safe_pos[:, None] * stride_moba_row + cols[None, :] * stride_moba_d,
+                        moba_out_ptr
+                        + safe_pos.to(tl.int64)[:, None] * stride_moba_row
+                        + cols[None, :] * stride_moba_d,
                         mask=mask_k[:, None] & mask_d[None, :],
                         other=0.0,
                     ).to(tl.float32)
@@ -875,8 +880,13 @@ def _fused_merge_softmax_kernel(
                         other=-float("inf"),
                     ).to(tl.float32)
                     factor_k = tl.where(mask_k, tl.exp(lse_k - max_lse), 0.0) * inv_total
+                    # ``safe_pos * head_dim`` exceeds int32 once a pass has
+                    # >= 2**31 routed elements (262144 training tokens); the
+                    # int64 cast keeps the gather address exact.
                     vals = tl.load(
-                        moba_out_ptr + safe_pos[:, None] * stride_moba_row + cols[None, :] * stride_moba_d,
+                        moba_out_ptr
+                        + safe_pos.to(tl.int64)[:, None] * stride_moba_row
+                        + cols[None, :] * stride_moba_d,
                         mask=mask_k[:, None] & mask_d[None, :],
                         other=0.0,
                     ).to(tl.float32)
