@@ -15,12 +15,11 @@
 """Ascend orchestration for Triton MoBA (forward, inference, backward)."""
 
 import os
-from functools import lru_cache
+import weakref
 
 import torch
 
 from flag_attn.runtime.backend._ascend.FLA.moba.attention import (
-    _attention_launch_config,
     _routed_attention_launch_config,
     _fused_merge_softmax_triton,
     _fused_merge_softmax_triton_inplace,
@@ -63,7 +62,9 @@ def _route_out_budget_bytes() -> int:
     floor = _SPARSE_ROUTE_OUT_BUDGET_BYTES
     try:
         _, total_bytes = torch.npu.mem_get_info()
-    except Exception:
+    except (RuntimeError, AttributeError):
+        # No usable NPU memory query (CPU build or a driver error): keep the
+        # conservative floor instead of failing the whole call.
         return floor
     return max(floor, int(total_bytes * 0.5))
 
@@ -73,20 +74,32 @@ def _uncached_sequence_lengths(cu_seqlens: torch.Tensor) -> tuple:
     return tuple(end - start for start, end in zip(bounds, bounds[1:]))
 
 
-@lru_cache(maxsize=8)
+# Host-copy cache for the packed sequence lengths.  A tensor cannot be a dict
+# key safely (``Tensor.__eq__`` returns a tensor), so the key is the storage
+# address plus the version counter and the entry stores a weak reference: a
+# different tensor that happens to reuse the address fails the identity check,
+# and the cache never keeps a caller tensor alive.
+_SEQUENCE_LENGTH_CACHE: dict = {}
+_SEQUENCE_LENGTH_CACHE_SIZE = 8
+
+
 def _cached_sequence_lengths(cu_seqlens: torch.Tensor, tensor_version: int) -> tuple:
     """Host copy of the packed sequence lengths, cached per tensor version.
 
     The inference path needs the sequence lengths twice on the host: to validate
     the caller's ``max_seqlen`` and to plan the routed rank passes.  Reading them
     once per distinct tensor version keeps both checks exact without a
-    device-to-host read on every call.  The tensor itself is part of the key, so
-    a different caller tensor never reuses stale lengths, and ``_version`` is
-    part of it, so an in-place ``cu_seqlens`` update re-reads (the same pattern
-    as ``_validated_chunk_metadata`` on the autograd path).
+    device-to-host read on every call.
     """
-    del tensor_version
-    return _uncached_sequence_lengths(cu_seqlens)
+    key = (cu_seqlens.data_ptr(), cu_seqlens.numel(), tensor_version)
+    entry = _SEQUENCE_LENGTH_CACHE.get(key)
+    if entry is not None and entry[0]() is cu_seqlens:
+        return entry[1]
+    lengths = _uncached_sequence_lengths(cu_seqlens)
+    if len(_SEQUENCE_LENGTH_CACHE) >= _SEQUENCE_LENGTH_CACHE_SIZE:
+        _SEQUENCE_LENGTH_CACHE.clear()
+    _SEQUENCE_LENGTH_CACHE[key] = (weakref.ref(cu_seqlens), lengths)
+    return lengths
 
 
 def _host_sequence_lengths(cu_seqlens: torch.Tensor) -> tuple:

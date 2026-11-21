@@ -42,8 +42,9 @@ from flag_attn.FLA.moba.routing import (
     cdiv,
 )
 
-_NEGATIVE_SENTINEL = -3.0e38
-# FP32 ids: chunk offsets are far below 2**24, so FP32 holds them exactly.
+# Candidate ids travel through FP32 rank tiles, so every id written by the
+# selector must be exactly representable there.  The selector enforces the
+# ``< 2**24`` bound explicitly; do not assume it from the shape.
 
 # Ascend rejects any launch whose grid product exceeds this value
 # (``Invalid_Argument EE1003 ... value N for parameter coreDim is invalid``).
@@ -60,7 +61,8 @@ _MAX_LAUNCH_GRID = 65535
 #     _varlen_attn_fwd_kernel          56 KiB
 #     _varlen_attn_bwd_dq_kernel      192 KiB
 #     _varlen_attn_bwd_dkdv_kernel     80 KiB
-#     _routed_gqa_attn_fwd_kernel     240 KiB
+#     _routed_gqa_attn_fwd_kernel     240 KiB (64-row); ~490 KiB with the
+#                                      shipped 128-row tile
 #     _chunk_topk_*_streaming_kernel    8 KiB
 #     all load/store-only kernels       0 KiB
 # Slices are therefore capped by a workspace budget as well as by legality.
@@ -89,19 +91,18 @@ _VARLEN_PROGRAMS_PER_SLICE = 4096
 # AICore watchdog: measured 0.92 s at 8192 programs, 1.84 s at 16384 and a
 # timeout at 65520 (D=128, 1024 chunks), so slice well below the legality cap.
 _TOPK_PROGRAMS_PER_SLICE = 8192
-# Parked candidates are 8 bytes per (tile, rank, token) and the buffer is per
-# launch; cap it so a large call does not reserve gigabytes for routing.
+# Parked candidates are 8 bytes per (tile, rank, token) plus a 4-byte tile
+# count per program.  The whole stage-1 scratch is launch-local, so the launch
+# is shrunk until this one buffer fits the budget below; the gather for that
+# token range consumes the same buffer before the next park launch reuses it.
 _TOPK_PARK_BUDGET_BYTES = 256 * 1024**2
 # Stage 2 ranks the candidate axis in groups of at most this many lanes.  128
-# lanes x 32 tokens keeps the score/id/offset tiles plus the unrolled rank chain
-# well inside the 192 KiB unified buffer; 512 lanes (the 524288-token case)
-# needs 225 KiB and fails to compile.  Shapes with fewer lanes take the
-# single-group path unchanged.
+# lanes x up to 32 tokens keeps the score/id tiles and the unrolled rank chain
+# inside the 192 KiB unified buffer; 512 lanes (the 524288-token case) needs
+# 225 KiB and fails to compile.  Shapes with fewer lanes take the single-group
+# path unchanged.
 _GATHER_MAX_CAND_LANES = 128
 # Load/store-only kernels reserve no workspace: legality-bound.
-_MERGE_ROWS_PER_SLICE = min(_MAX_LAUNCH_GRID, _workspace_programs(0))
-# Measured 0 KiB/program (loads/stores only, disjoint rows), but keep every
-# gather/scatter launch at 8192 programs so one launch stays short.
 _GATHER_ROWS_PER_SLICE = 8192
 _CHUNK_MEAN_PROGRAMS_PER_SLICE = min(_MAX_LAUNCH_GRID, _workspace_programs(0))
 _GATHER_KV_ROWS_PER_SLICE = 8192
@@ -379,10 +380,12 @@ def _chunk_topk_gather_kernel(
     The candidate axis is ranked in groups of at most ``GROUP_CAND`` lanes:
     materializing all ``CAND_TILES * BLOCK_TOPK`` lanes at once (512 at the
     524288-token case) needs 225 KiB of the 192 KiB unified buffer for the
-    score, id and offset tiles alone.  Each group is ranked exactly by
-    (score desc, chunk id asc), then merged with the running top list by
-    ranking the ``2 * BLOCK_TOPK`` join, which preserves that order because
-    the group lists and the running list are disjoint in id.
+    score and id tiles alone.  ``NUM_GROUPS`` is a ceiling, so the last group
+    may be partially filled; its live mask keeps the unused lanes out of the
+    ranking.  Each group is ranked exactly by (score desc, chunk id asc), then
+    merged with the running top list by ranking the ``2 * BLOCK_TOPK`` join,
+    which preserves that order because the group lists and the running list are
+    disjoint in id.
     """
     pid_tok = tl.program_id(0) + pid_tok_offset
     pid_head = tl.program_id(1)
@@ -423,9 +426,13 @@ def _chunk_topk_gather_kernel(
         best_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1.0, dtype=tl.float32)
         for group in range(0, NUM_GROUPS):
             cand_lane = group * GROUP_CAND + group_lane
+            # The last group may be partially filled (NUM_GROUPS is a ceil), so
+            # clamp the tile index: masked-off lanes then still address inside
+            # this program's scratch slot instead of the next one.
+            cand_tile = tl.minimum(cand_lane // BLOCK_TOPK, CAND_TILES - 1)
             gather = (
                 park_base
-                + (cand_lane // BLOCK_TOPK)[:, None] * BLOCK_TOPK * BLOCK_TOK_PARK
+                + cand_tile[:, None] * BLOCK_TOPK * BLOCK_TOK_PARK
                 + (cand_lane % BLOCK_TOPK)[:, None] * BLOCK_TOK_PARK
                 + token_shift
                 + token_lane[None, :]
@@ -526,133 +533,78 @@ def _merge_candidates(best_scores, best_ids, tile_scores, tile_ids, BLOCK_TOK: t
     return merged_scores, merged_ids
 
 
-@triton.jit
-def _chunk_topk_batched_streaming_kernel(
-    q_ptr,
-    chunk_means_ptr,
-    chunk_end_ptr,
-    cu_seqlens_ptr,
-    selected_chunks_ptr,
-    num_heads,
-    stride_q_seq,
-    stride_q_head,
-    stride_q_d,
-    stride_chunk_mean_chunk,
-    stride_chunk_mean_head,
-    stride_chunk_mean_d,
-    stride_selected_rank,
-    stride_selected_head,
-    stride_selected_token,
-    HEAD_DIM: tl.constexpr,
-    GROUP_SIZE: tl.constexpr,
-    MAX_CHUNKS_PER_SEQUENCE: tl.constexpr,
-    CHUNK_SIZE: tl.constexpr,
-    TOPK: tl.constexpr,
-    BLOCK_TOPK: tl.constexpr,
-    BLOCK_TOK: tl.constexpr,
-    BLOCK_CHUNK: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    pid_tok_offset,
-    batch_offset,
-):
-    """Dense-slot streaming top-k for the inference path (no host readback)."""
-    pid_tok = tl.program_id(0) + pid_tok_offset
-    pid_head = tl.program_id(1)
-    batch = tl.program_id(2) + batch_offset
-    if pid_head >= num_heads:
-        return
+def _topk_park_plan(
+    max_chunks_per_sequence: int,
+    block_chunk: int,
+    block_topk: int,
+    block_tok: int,
+    num_heads: int,
+    batch_size: int,
+) -> dict:
+    """Launch and scratch geometry for the two-stage streaming selector.
 
-    kv_head = pid_head // GROUP_SIZE
-    sequence_start = tl.load(cu_seqlens_ptr + batch)
-    sequence_end = tl.load(cu_seqlens_ptr + batch + 1)
+    Kept as a pure function so the three hard invariants are unit-testable
+    without a device:
 
-    local_tokens = pid_tok * BLOCK_TOK + tl.arange(0, BLOCK_TOK)
-    offs_token = sequence_start + local_tokens
-    token_mask = offs_token < sequence_end
-    offs_d = tl.arange(0, BLOCK_D)
-    mask_d = offs_d < HEAD_DIM
-    chunk_rows = tl.arange(0, BLOCK_CHUNK)
-    lane = chunk_rows.to(tl.float32)[None, :]
-
-    q_values = tl.load(
-        q_ptr + offs_token[:, None] * stride_q_seq + pid_head * stride_q_head + offs_d[None, :] * stride_q_d,
-        mask=token_mask[:, None] & mask_d[None, :],
-        other=0.0,
+    * coverage: ``num_groups * group_cand`` spans every candidate lane, so the
+      partially filled last group is still ranked (T1);
+    * token tile: ``group_tok <= block_tok`` gives ``tokens_per_park >= 1`` for
+      every TopK tile (T3);
+    * budget: one park launch allocates at most ``_TOPK_PARK_BUDGET_BYTES`` of
+      score/id/count scratch (T4).
+    """
+    cand_tiles = max(1, cdiv(max_chunks_per_sequence, block_chunk))
+    if cand_tiles > 8:
+        # 16 live tile slots plus the parking index tiles push the 128-token
+        # park kernel past the unified buffer; narrow the chunk tile instead.
+        block_chunk = 32
+        cand_tiles = max(1, cdiv(max_chunks_per_sequence, block_chunk))
+    park_program_bytes = cand_tiles * block_topk * block_tok * 8 + 4
+    park_programs = max(1, _TOPK_PARK_BUDGET_BYTES // park_program_bytes)
+    budget = min(_TOPK_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID, park_programs)
+    # Stage 2 has no per-program scratch, so it keeps the full slice budget;
+    # tying it to the park budget would multiply its launch count for no reason.
+    gather_budget = min(_TOPK_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID)
+    batches_per_launch = max(1, budget // max(1, num_heads))
+    blocks_per_launch = max(
+        1,
+        budget // (num_heads * min(batch_size, batches_per_launch)),
     )
+    group_tok = min(block_tok, 64 if cand_tiles <= 8 else 32)
+    total_cand_lanes = cand_tiles * block_topk
+    group_cand = min(total_cand_lanes, _GATHER_MAX_CAND_LANES)
+    # Ceil, not floor: the last group may be partially filled but must still be
+    # ranked, otherwise its candidates are silently dropped from the selection.
+    num_groups = cdiv(total_cand_lanes, group_cand)
+    return {
+        "cand_tiles": cand_tiles,
+        "block_chunk": block_chunk,
+        "park_program_bytes": park_program_bytes,
+        "park_programs": park_programs,
+        "budget": budget,
+        "gather_budget": gather_budget,
+        "batches_per_launch": batches_per_launch,
+        "blocks_per_launch": blocks_per_launch,
+        "group_tok": group_tok,
+        "tokens_per_park": block_tok // group_tok,
+        "total_cand_lanes": total_cand_lanes,
+        "group_cand": group_cand,
+        "num_groups": num_groups,
+        "num_heads": num_heads,
+    }
 
-    best_scores = tl.full([BLOCK_TOK, BLOCK_TOPK], -3.0e38, dtype=tl.float32)
-    best_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1.0, dtype=tl.float32)
-    chunk_base = batch * MAX_CHUNKS_PER_SEQUENCE
 
-    # A historical chunk c ends at start + (c + 1) * CHUNK_SIZE, so only the
-    # chunks below the causal frontier of this tile's last token can be
-    # selected. Scanning that prefix instead of the per-sequence capacity is
-    # exact: every excluded chunk fails the ``token >= chunk_end`` test anyway.
-    if CHUNK_SIZE > 0:
-        local_last = tl.minimum(
-            pid_tok * BLOCK_TOK + BLOCK_TOK - 1,
-            sequence_end - sequence_start - 1,
-        )
-        history_chunks = tl.maximum(local_last // CHUNK_SIZE, 0)
-        history_chunks = tl.minimum(history_chunks, MAX_CHUNKS_PER_SEQUENCE)
-        num_chunk_tiles = (history_chunks + BLOCK_CHUNK - 1) // BLOCK_CHUNK
-    else:
-        num_chunk_tiles = (MAX_CHUNKS_PER_SEQUENCE + BLOCK_CHUNK - 1) // BLOCK_CHUNK
+def _gather_blocks_per_launch(plan: dict, batch_extent: int) -> int:
+    """Token blocks one stage-2 launch may consume.
 
-    for chunk_tile in range(0, num_chunk_tiles):
-        local_start = chunk_tile * BLOCK_CHUNK
-        local_chunks = local_start + chunk_rows
-        chunk_mask = local_chunks < MAX_CHUNKS_PER_SEQUENCE
-        chunk_offsets = chunk_base + local_chunks
-        safe_offsets = tl.where(chunk_mask, chunk_offsets, chunk_base)
-
-        chunk_values = tl.load(
-            chunk_means_ptr
-            + safe_offsets[:, None] * stride_chunk_mean_chunk
-            + kv_head * stride_chunk_mean_head
-            + offs_d[None, :] * stride_chunk_mean_d,
-            mask=chunk_mask[:, None] & mask_d[None, :],
-            other=0.0,
-        )
-        gating = tl.dot(q_values, tl.trans(chunk_values), out_dtype=tl.float32)
-
-        chunk_end = tl.load(chunk_end_ptr + safe_offsets, mask=chunk_mask, other=0)
-        valid = (
-            chunk_mask[None, :]
-            & token_mask[:, None]
-            & (chunk_end[None, :] > sequence_start)
-            & (offs_token[:, None] >= chunk_end[None, :])
-        )
-        scores = tl.where(valid, gating, -3.0e38)
-
-        tile_scores = tl.full([BLOCK_TOK, BLOCK_TOPK], -3.0e38, dtype=tl.float32)
-        tile_ids = tl.full([BLOCK_TOK, BLOCK_TOPK], -1.0, dtype=tl.float32)
-        tile_scores, tile_ids = _rank_candidates(
-            scores,
-            lane,
-            (chunk_base + local_start).to(tl.float32),
-            tile_scores,
-            tile_ids,
-            BLOCK_TOPK,
-        )
-        best_scores, best_ids = _merge_candidates(
-            best_scores,
-            best_ids,
-            tile_scores,
-            tile_ids,
-            BLOCK_TOK,
-            BLOCK_TOPK,
-        )
-
-    rank_offsets = tl.arange(0, BLOCK_TOPK)
-    selected = tl.trans(best_ids).to(tl.int32)
-    tl.store(
-        selected_chunks_ptr
-        + rank_offsets[:, None] * stride_selected_rank
-        + pid_head * stride_selected_head
-        + offs_token[None, :] * stride_selected_token,
-        selected,
-        mask=(rank_offsets[:, None] < TOPK) & token_mask[None, :] & (selected >= 0),
+    The park scratch is launch-local, so a gather launch may never cover more
+    token blocks than its own stage-1 launch parked; the budget is a second,
+    independent bound on the program count.
+    """
+    per_block = plan["num_heads"] * batch_extent * plan["tokens_per_park"]
+    return min(
+        plan["blocks_per_launch"],
+        max(1, plan["gather_budget"] // per_block),
     )
 
 
@@ -680,8 +632,10 @@ def _compute_selected_chunks_batched_streaming_triton(
         raise ValueError(f"q heads ({num_heads}) must be divisible by kv heads ({num_kv_heads})")
     # Chunk ids are FP32 in this kernel (lane-based rank chain) and are written
     # out by casting ``id_base + lane``, so every id must be exact in FP32.
-    # Ids are dense slots ``batch * capacity + chunk``; one batch of 65536
-    # chunks already needs 16.8M slots. Refuse rather than store a rounded id.
+    # Ids are dense slots ``batch * capacity + chunk``: a single batch of
+    # 65536 chunks needs only 65536 slots, but 256 such batches need 16.8M,
+    # which is where the 2**24 exactness bound starts to matter.  Refuse
+    # rather than store a rounded id.
     if num_chunk_slots >= (1 << 24):
         raise ValueError(
             f"routing top-k needs {num_chunk_slots} dense chunk slots, but the "
@@ -718,34 +672,26 @@ def _compute_selected_chunks_batched_streaming_triton(
     park_ids = None
     park_counts = None
     # ``batch`` selects dense chunk slots, so it stays a global index via
-    # ``batch_offset``: both grid dimensions can then be partitioned.
-    budget = min(_TOPK_PROGRAMS_PER_SLICE, _MAX_LAUNCH_GRID)
-    batches_per_launch = max(1, budget // max(1, num_heads))
-    blocks_per_launch = max(
-        1,
-        budget // (num_heads * min(batch_size, batches_per_launch)),
+    # ``batch_offset``: both grid dimensions can then be partitioned.  The
+    # geometry (coverage, token tile, scratch budget) is a pure function so the
+    # invariants are covered by unit tests.
+    plan = _topk_park_plan(
+        max_chunks_per_sequence,
+        block_chunk,
+        block_topk,
+        block_tok,
+        num_heads,
+        batch_size,
     )
-    # Stage 1 parks each tile's candidates; stage 2 runs one rank chain over
-    # them.  The scratch is sized for one launch and reused by later launches,
-    # and the launch is shrunk until that scratch fits the park budget: the
-    # candidates are 8 bytes per (tile, rank, token), which is 32x the score
-    # tile they came from, so an unbounded launch would eat GBs.
-    cand_tiles = max(1, cdiv(max_chunks_per_sequence, block_chunk))
-    if cand_tiles > 8:
-        # 16 live tile slots plus the parking index tiles push the 128-token
-        # park kernel past the unified buffer; narrow the chunk tile instead.
-        block_chunk = 32
-        cand_tiles = max(1, cdiv(max_chunks_per_sequence, block_chunk))
-    park_program_bytes = cand_tiles * block_topk * block_tok * 8
-    park_programs = max(1, _TOPK_PARK_BUDGET_BYTES // park_program_bytes)
-    budget = min(budget, park_programs)
-    # The gather tile is [min(CAND_TILES * BLOCK_TOPK, _GATHER_MAX_CAND_LANES),
-    # tokens]; wider chunk spaces also narrow the stage-2 token tile because the
-    # candidate loop runs once per group.
-    group_tok = min(block_tok, 64) if cand_tiles <= 8 else 32
-    total_cand_lanes = cand_tiles * block_topk
-    group_cand = min(total_cand_lanes, _GATHER_MAX_CAND_LANES)
-    num_groups = total_cand_lanes // group_cand
+    cand_tiles = plan["cand_tiles"]
+    block_chunk = plan["block_chunk"]
+    budget = plan["budget"]
+    batches_per_launch = plan["batches_per_launch"]
+    blocks_per_launch = plan["blocks_per_launch"]
+    group_tok = plan["group_tok"]
+    tokens_per_park = plan["tokens_per_park"]
+    group_cand = plan["group_cand"]
+    num_groups = plan["num_groups"]
     for batch_start in range(0, batch_size, batches_per_launch):
         batch_end = min(batch_start + batches_per_launch, batch_size)
         batch_extent = batch_end - batch_start
@@ -795,11 +741,12 @@ def _compute_selected_chunks_batched_streaming_triton(
             )
             # Stage 2 must keep stage 1's batch slicing (the scratch is indexed
             # by the launch-local batch id) and may only slice the token axis.
-            tokens_per_park = block_tok // group_tok
-            gblocks_per_launch = max(
-                1,
-                budget // (num_heads * batch_extent * tokens_per_park),
-            )
+            # ``tokens_per_park >= 1`` is guaranteed by the plan.
+            assert tokens_per_park >= 1
+            # The park scratch is launch-local: a gather launch may consume at
+            # most the token blocks parked by its own stage-1 launch.  Crossing
+            # that boundary reads slots that were never written.
+            gblocks_per_launch = _gather_blocks_per_launch(plan, batch_extent)
             for gblock_start in range(block_start, block_end, gblocks_per_launch):
                 gblock_end = min(gblock_start + gblocks_per_launch, block_end)
                 _chunk_topk_gather_kernel[
@@ -978,6 +925,13 @@ def _compute_selected_chunks_streaming_triton(
     num_heads = q.shape[1]
     if num_heads % num_kv_heads != 0:
         raise ValueError(f"q heads ({num_heads}) must be divisible by kv heads ({num_kv_heads})")
+    # The training scan writes ``chunk_start + lane`` through FP32 rank tiles,
+    # exactly like the inference selector, so it needs the same exactness guard.
+    if num_chunks >= (1 << 24):
+        raise ValueError(
+            f"training top-k needs {num_chunks} compacted chunks, but FP32 "
+            f"chunk ids are exact only below {1 << 24}; split the batch"
+        )
     if topk <= 0 or num_chunks == 0:
         return torch.empty(
             (0, num_heads, q.shape[0]),
@@ -1122,6 +1076,7 @@ def _scatter_route_metadata_kernel(
     route_positions_ptr,
     num_slots,
     num_routes_ptr,
+    start_offset,
     BLOCK: tl.constexpr,
 ):
     """Invert the expert-sorted permutation into compacted route positions.
@@ -1136,7 +1091,7 @@ def _scatter_route_metadata_kernel(
     approximate for values near 2**24 and would mangle the tail routes of every
     rank, so ``query_indices`` is derived with an exact torch remainder instead.
     """
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = start_offset + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < num_slots
     slot = tl.load(order_ptr + offsets, mask=mask, other=0)
     num_routes = tl.load(num_routes_ptr)
@@ -1150,8 +1105,9 @@ def _scatter_route_metadata_kernel(
 def _compact_routes_int64(selected_chunks: torch.Tensor, num_chunks: int, num_heads: int, seqlen: int):
     """Fallback for expert spaces that float32 cannot represent exactly.
 
-    ``num_chunks * num_heads`` reaching 2**24 needs >128M chunks, which no
-    supported sequence length produces; keep the exact int64 path anyway.
+    ``num_chunks * num_heads`` reaching 2**24 needs more than ``2**24 /
+    num_heads`` chunks (1M chunks at 16 heads), which no supported sequence
+    length produces; keep the exact int64 path anyway.
     """
     topk = selected_chunks.shape[0]
     device = selected_chunks.device
@@ -1212,6 +1168,18 @@ def _compact_routes(selected_chunks: torch.Tensor, num_chunks: int, num_heads: i
     device = selected_chunks.device
     num_slots = selected_chunks.numel()
     num_experts = num_chunks * num_heads
+    # Slots, query indices and route positions are int32 throughout this path.
+    # Reject the shape explicitly instead of wrapping the index arithmetic.
+    if num_slots >= (1 << 31):
+        raise ValueError(
+            f"routing compaction needs {num_slots} route slots, but route and "
+            "query indices are int32; split the batch into smaller calls"
+        )
+    if seqlen * num_heads >= (1 << 31):
+        raise ValueError(
+            f"routing compaction needs a {seqlen * num_heads}-element query "
+            "index space, which exceeds int32; split the batch"
+        )
     if num_experts >= (1 << 24):
         return _compact_routes_int64(selected_chunks, num_chunks, num_heads, seqlen)
     if num_slots == 0:
@@ -1255,16 +1223,22 @@ def _compact_routes(selected_chunks: torch.Tensor, num_chunks: int, num_heads: i
             torch.full_like(order, -1),
         )
     else:
-        # FP32 keys would round slot ids >= 2**24 and break the inverse.
-        _scatter_route_metadata_kernel[(cdiv(num_slots, _ROUTE_SCATTER_BLOCK),)](
-            order,
-            route_positions,
-            num_slots,
-            expert_offsets[num_experts:],
-            BLOCK=_ROUTE_SCATTER_BLOCK,
-            num_warps=4,
-            num_stages=1,
-        )
+        # FP32 keys would round slot ids >= 2**24 and break the inverse.  The
+        # grid is legality-bound, so walk the slots in 65535-program chunks
+        # instead of emitting one oversized launch.
+        num_blocks = cdiv(num_slots, _ROUTE_SCATTER_BLOCK)
+        for block_start in range(0, num_blocks, _MAX_LAUNCH_GRID):
+            block_end = min(block_start + _MAX_LAUNCH_GRID, num_blocks)
+            _scatter_route_metadata_kernel[(block_end - block_start,)](
+                order,
+                route_positions,
+                num_slots,
+                expert_offsets[num_experts:],
+                block_start * _ROUTE_SCATTER_BLOCK,
+                BLOCK=_ROUTE_SCATTER_BLOCK,
+                num_warps=4,
+                num_stages=1,
+            )
     route_positions = route_positions.view(topk, seqlen, num_heads).reshape(topk, seqlen * num_heads)
     return query_indices, route_positions, expert_counts, expert_offsets
 

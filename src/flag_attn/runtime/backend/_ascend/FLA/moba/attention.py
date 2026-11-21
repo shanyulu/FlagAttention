@@ -34,7 +34,6 @@ from flag_attn.FLA.moba.attention import (
 from flag_attn.FLA.moba.routing import cdiv
 from flag_attn.runtime.backend._ascend.FLA.moba.routing import (
     _MAX_LAUNCH_GRID,
-    _MERGE_ROWS_PER_SLICE,
     _ROUTED_DESC_SLICE,
     _VARLEN_PROGRAMS_PER_SLICE,
 )
@@ -70,10 +69,11 @@ def _attention_launch_config(head_dim: int, device: torch.device):
 # Routed-attention tiling.  One program owns ``_ROUTED_BLOCK_M`` route rows of one
 # expert, so the row tile also sets the descriptor granularity: 128 halves the
 # descriptor count against the shared varlen tile of 64.  Measured on the 910B
-# (8192 tokens, D=128, C=128, K=8, production inputs) that is 10.37 -> 5.97 ms
+# (8192 tokens, D=128, C=128, K=8, production inputs) that is 10.37 -> 7.83 ms
 # of routed attention with bit-identical output, because the per-program start
 # (~0.4 us) and the expert's K/V reload are paid once per 128 rows instead of
-# once per 64.  Larger head dims keep the shared small tile.
+# once per 64.  The 5.97 ms quoted by an earlier draft of this comment did not
+# reproduce.  Larger head dims keep the shared small tile.
 _ROUTED_BLOCK_M = 128
 
 
@@ -418,11 +418,12 @@ def _routed_sparse_attention_triton(
     # bounds the reserved workspace (~490 KiB/program after the 128-row retile)
     # and the launch count: the 8192-program slice used before K10-4 would have
     # reserved 3.9 GB at 8192 tokens and owned the peak there.  The shipped rule
-    # is `min(_ROUTED_DESC_SLICE, cdiv(descriptors, 8))`, which is 1024
-    # programs (8 launches) at 8192 tokens and reserves ~0.5 GB instead
-    # (measured peak 1.39 -> 0.89 GB, no latency change); at 524288 tokens the
-    # 2048-program cap applies, so a full pass of 196608 descriptors is 96
-    # launches.
+    # is `min(_ROUTED_DESC_SLICE, _MAX_LAUNCH_GRID, max(1, cdiv(descriptors,
+    # 8)))`, which is 1024 programs (8 launches) at 8192 tokens and reserves
+    # ~0.5 GB instead (measured peak 1.39 -> 0.89 GB, no latency change); at
+    # 524288 tokens the 2048-program cap applies, so a full pass of 196608
+    # descriptors is 96 launches.  Both clamps are inert for every official
+    # shape because ``_ROUTED_DESC_SLICE`` (2048) is the smallest bound.
     descriptor_slice = min(
         _ROUTED_DESC_SLICE,
         _MAX_LAUNCH_GRID,
